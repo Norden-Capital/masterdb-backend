@@ -38,7 +38,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -58,14 +57,13 @@ import java.util.concurrent.TimeUnit;
 public class MtaInstallService implements DisposableBean {
 
     static final int MAX_LOG = 256 * 1024;
-    static final Set<String> SUPPORTED = Set.of("ubuntu:22.04", "ubuntu:24.04", "almalinux:8", "almalinux:9",
-            "almalinux:10");
     private static final Logger log = LoggerFactory.getLogger(MtaInstallService.class);
 
     private final JdbcTemplate jdbc;
     private final ServerService servers;
     private final ServerSsh ssh;
     private final DnsRecordService dnsRecords;
+    private final DkimKeyService dkimKeys;
     private final ActivityLog activity;
     private final Clock clock;
     private final TransactionTemplate tx;
@@ -78,11 +76,12 @@ public class MtaInstallService implements DisposableBean {
     private final Map<Long, String> passwords = new ConcurrentHashMap<>();
 
     public MtaInstallService(JdbcTemplate jdbc, ServerService servers, ServerSsh ssh, DnsRecordService dnsRecords,
-            ActivityLog activity, Clock clock, PlatformTransactionManager transactions) {
+            DkimKeyService dkimKeys, ActivityLog activity, Clock clock, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.servers = servers;
         this.ssh = ssh;
         this.dnsRecords = dnsRecords;
+        this.dkimKeys = dkimKeys;
         this.activity = activity;
         this.clock = clock;
         this.tx = new TransactionTemplate(transactions);
@@ -94,29 +93,49 @@ public class MtaInstallService implements DisposableBean {
     }
 
     public record InstallView(UUID publicId, UUID serverId, String serverName, String domain, String heloHost,
-            boolean webmail, String webmailLogin, Status status, int stepsDone, int stepsTotal, String currentStep,
+            String os, String osLabel, boolean newDkimKey, boolean webmail, String webmailLogin, Status status, int stepsDone, int stepsTotal, String currentStep,
             String error, List<StepView> steps, String log, int logLength, int logFrom, String dkimSelector,
             String dkimPublicKey, UUID domainId, String startedBy, Instant createdAt, Instant startedAt,
             Instant finishedAt) {
     }
 
-    public record StartRequest(UUID serverId, boolean webmail, String webmailLogin, String webmailPassword) {
+    public record StartRequest(UUID serverId, String os, boolean newDkimKey, boolean webmail, String webmailLogin,
+            String webmailPassword) {
+        public StartRequest(UUID serverId, boolean webmail, String webmailLogin, String webmailPassword) {
+            this(serverId, null, false, webmail, webmailLogin, webmailPassword);
+        }
+
+        @Override
+        public String toString() {
+            return "StartRequest[" + serverId + ", " + os + "]";
+        }
+    }
+
+    /** One choice of the OS picker. */
+    public record OsChoice(String key, String label, boolean isDefault) {
+    }
+
+    public static List<OsChoice> osChoices() {
+        return java.util.Arrays.stream(MtaOs.values()).map(o -> new OsChoice(o.key(), o.label(),
+                o == MtaOs.DEFAULT)).toList();
     }
 
     /** A server as the Install MTA page sees it: can it get an MTA now, and if not, why. */
-    public record Candidate(UUID publicId, String name, String ip, String os, String domain, String heloHost,
-            boolean ready, String reason, Instant mtaInstalledAt, UUID lastInstallId, Status lastInstallStatus) {
+    public record Candidate(UUID publicId, String name, String ip, String os, String detectedOs, String domain,
+            String heloHost, boolean ready, String reason, Instant mtaInstalledAt, boolean dkimKeySaved,
+            UUID lastInstallId, Status lastInstallStatus) {
     }
 
     private record Job(long id, UUID publicId, long serverId, Long domainId, String domain, String heloHost,
-            boolean webmail, String webmailLogin, Status status, int stepsDone, int stepsTotal, String currentStep,
+            MtaOs os, boolean newDkimKey, boolean webmail, String webmailLogin, Status status, int stepsDone, int stepsTotal, String currentStep,
             String error, String log, String dkimSelector, String dkimKey, String actorLabel, Instant createdAt,
             Instant startedAt, Instant finishedAt) {
     }
 
     private static final RowMapper<Job> JOB = (rs, n) -> new Job(rs.getLong("id"), rs.getObject("public_id",
             UUID.class), rs.getLong("server_id"), (Long) rs.getObject("domain_id"), rs.getString("domain_name"),
-            rs.getString("helo_host"), rs.getBoolean("webmail"), rs.getString("webmail_login"),
+            rs.getString("helo_host"), MtaOs.byKey(rs.getString("os")).orElse(MtaOs.DEFAULT),
+            rs.getBoolean("new_dkim_key"), rs.getBoolean("webmail"), rs.getString("webmail_login"),
             Status.valueOf(rs.getString("status")), rs.getInt("steps_done"), rs.getInt("steps_total"),
             rs.getString("current_step"), rs.getString("error"), rs.getString("log"), rs.getString("dkim_selector"),
             rs.getString("dkim_public_key"), rs.getString("actor_label"), ts(rs.getTimestamp("created_at")),
@@ -140,6 +159,16 @@ public class MtaInstallService implements DisposableBean {
         if (why != null) {
             throw new ServerNotReadyException(why);
         }
+        MtaOs os = req.os() == null || req.os().isBlank() ? MtaOs.DEFAULT : MtaOs.byKey(req.os()).orElseThrow(() ->
+                BadRequestException.validation("os", "must be one of ubuntu-22.04, ubuntu-24.04, almalinux-8, "
+                        + "almalinux-9, almalinux-10"));
+        // What Connect read from /etc/os-release: refuse a mismatch before anything runs (the install's first
+        // step checks again on the server itself).
+        if (s.osId() != null && s.osVersion() != null && !os.matches(s.osId(), s.osVersion())) {
+            throw new ServerNotReadyException(MtaPlan.MISMATCH + " server runs " + (s.item().os() == null
+                    ? s.osId() + " " + s.osVersion() : s.item().os()) + ", you picked " + os.label()
+                    + ". Nothing was changed.");
+        }
         String login = req.webmail() ? blankToNull(req.webmailLogin()) : null;
         String password = req.webmail() ? req.webmailPassword() : null;
         if (req.webmail()) {
@@ -158,21 +187,28 @@ public class MtaInstallService implements DisposableBean {
                 throw BadRequestException.validation(errors);
             }
         }
-        List<Step> steps = MtaPlan.steps(new MtaPlan.Input(s.item().domain().name(), s.item().heloHost(),
-                req.webmail(), login, password));
+        List<Step> steps = MtaPlan.steps(new MtaPlan.Input(os, s.item().domain().name(), s.item().heloHost(),
+                req.webmail(), login, password, null));
         Timestamp now = Timestamp.from(clock.instant());
         UUID id = UUID.randomUUID();
         Long domainId = s.domainId();
         try {
             tx.executeWithoutResult(t -> {
-                jdbc.update("insert into mta_installs (public_id, server_id, domain_id, domain_name, helo_host, webmail, "
-                                + "webmail_login, status, steps_total, dkim_selector, actor_public_id, actor_label, "
-                                + "created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?)",
-                        id, s.id(), domainId, s.item().domain().name(), s.item().heloHost(), req.webmail(), login,
-                        steps.size(), MtaPlan.SELECTOR, caller.userPublicId(), caller.email(), now, now);
+                jdbc.update("insert into mta_installs (public_id, server_id, domain_id, domain_name, helo_host, os, "
+                                + "new_dkim_key, webmail, webmail_login, status, steps_total, dkim_selector, "
+                                + "actor_public_id, actor_label, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, "
+                                + "?, 'QUEUED', ?, ?, ?, ?, ?, ?)",
+                        id, s.id(), domainId, s.item().domain().name(), s.item().heloHost(), os.key(),
+                        req.newDkimKey(), req.webmail(), login, steps.size(), MtaPlan.SELECTOR, caller.userPublicId(),
+                        caller.email(), now, now);
+                // Made (or reused) now, in the same transaction: the job only ever reads the saved key.
+                DkimKeyService.Key key = dkimKeys.forInstall(s.id(), s.item().publicId(), s.item().domain().name(),
+                        req.newDkimKey());
                 Map<String, Object> details = new LinkedHashMap<>();
                 details.put("install", id.toString());
                 details.put("domain", s.item().domain().name());
+                details.put("os", os.key());
+                details.put("dkimKey", key.reused() ? "reused" : "new");
                 details.put("webmail", req.webmail());
                 activity.record(ActivityAction.MTA_INSTALL_STARTED, Party.of(caller), ServerService.party(s), details);
             });
@@ -202,20 +238,9 @@ public class MtaInstallService implements DisposableBean {
         if (s.item().domain() == null || s.item().heloHost() == null) {
             return "Link a domain to this server first: the MTA's host name and DKIM key are for that domain.";
         }
-        String os = (s.osId() == null ? "" : s.osId()) + ":" + major(s.osId(), s.osVersion());
-        if (!SUPPORTED.contains(os)) {
-            return "Unsupported operating system (" + (s.item().os() == null ? "unknown" : s.item().os())
-                    + "). Supported: Ubuntu 22.04 / 24.04, AlmaLinux 8 / 9 / 10.";
-        }
         return null;
     }
 
-    private static String major(String id, String version) {
-        if (version == null) {
-            return "";
-        }
-        return "almalinux".equals(id) && version.contains(".") ? version.substring(0, version.indexOf('.')) : version;
-    }
 
     // ---- the job -----------------------------------------------------------------
 
@@ -225,15 +250,24 @@ public class MtaInstallService implements DisposableBean {
             return;
         }
         String password = passwords.remove(jobId);
-        LogBuffer out = new LogBuffer(jobId, new LogScrubber(password == null ? List.of() : List.of(password)));
         Server s;
         List<Step> steps;
+        DkimKeyService.Key key;
+        LogBuffer out;
         try {
             s = servers.find(serverPublicId(job.serverId()));
-            steps = MtaPlan.steps(new MtaPlan.Input(job.domain(), job.heloHost(), job.webmail(), job.webmailLogin(),
-                    password == null ? "" : password));
+            key = dkimKeys.load(job.serverId(), s.item().publicId(), job.domain());
+            out = new LogBuffer(jobId, new LogScrubber(secrets(password, key)));
+            if (key == null) {
+                finish(job, Status.FAILED, "The DKIM key for " + job.domain() + " is missing. Start the install "
+                        + "again.", out);
+                return;
+            }
+            steps = MtaPlan.steps(new MtaPlan.Input(job.os(), job.domain(), job.heloHost(), job.webmail(),
+                    job.webmailLogin(), password == null ? "" : password, key.privatePem()));
         } catch (RuntimeException e) {
-            finish(job, Status.FAILED, "The install couldn't start: the server or its domain changed.", out);
+            finish(job, Status.FAILED, "The install couldn't start: the server or its domain changed.",
+                    new LogBuffer(jobId, new LogScrubber(List.of())));
             return;
         }
         if (job.webmail() && password == null) {
@@ -245,6 +279,7 @@ public class MtaInstallService implements DisposableBean {
                 Timestamp.from(clock.instant()), Timestamp.from(clock.instant()), jobId);
         String dkim = null;
         int done = 0;
+        final DkimKeyService.Key dkimKey = key;
         for (Step step : steps) {
             // Marked INTERRUPTED meanwhile (restart recovery): this worker stops and changes nothing more.
             Integer mine = tx.execute(t -> jdbc.update("update mta_installs set current_step = ?, updated_at = ? "
@@ -266,19 +301,25 @@ public class MtaInstallService implements DisposableBean {
                     Result r = ssh.runScript(s, step.script(), step.timeout(), out::add);
                     if (r.exitCode() != 0) {
                         out.flush();
-                        finish(job, Status.FAILED, "Step \"" + step.label() + "\" failed (exit code " + r.exitCode()
+                        String mismatch = step.key().equals("preflight") ? MtaPlan.mismatch(r.output()) : null;
+                        finish(job, Status.FAILED, mismatch != null ? mismatch + " Nothing was changed."
+                                : "Step \"" + step.label() + "\" failed (exit code " + r.exitCode()
                                 + "). See the log; fix the cause and run the install again.", out);
                         return;
                     }
-                    if (step.key().equals("dkim-read")) {
-                        dkim = MtaPlan.dkimPublicKey(r.output());
-                        if (dkim == null) {
+                    if (step.key().equals("dkim-check")) {
+                        String onServer = MtaPlan.serverPublicKey(r.output());
+                        if (onServer == null || (!onServer.isEmpty() && !onServer.equals(dkimKey.publicKey()))) {
                             out.flush();
-                            finish(job, Status.FAILED, "The DKIM public key couldn't be read from the server.", out);
+                            finish(job, Status.FAILED, "The DKIM key on the server isn't the one MasterDB saved. Run "
+                                    + "the install again.", out);
                             return;
                         }
-                        String key = dkim;
-                        update(jobId, "update mta_installs set dkim_public_key = ? where id = ?", key, jobId);
+                        out.add(onServer.isEmpty() ? "openssl isn't installed: the key file is there, its content "
+                                + "wasn't compared." : "The server's DKIM key matches MasterDB's.");
+                        dkim = dkimKey.publicKey();
+                        String pub = dkim;
+                        update(jobId, "update mta_installs set dkim_public_key = ? where id = ?", pub, jobId);
                     }
                 }
             } catch (SshFailure f) {
@@ -299,11 +340,25 @@ public class MtaInstallService implements DisposableBean {
                     Timestamp.from(clock.instant()), jobId);
         }
         Timestamp now = Timestamp.from(clock.instant());
-        tx.executeWithoutResult(t -> jdbc.update("update servers set mta_installed_at = ?, mta_domain = ?, "
+        tx.executeWithoutResult(t -> jdbc.update("update servers set mta_installed_at = ?, mta_domain = ?, mta_os = ?, "
                 + "mta_webmail = coalesce(mta_webmail, false) or ?, updated_at = ? where id = ?", now, job.domain(),
-                job.webmail(), now, job.serverId()));
+                job.os().key(), job.webmail(), now, job.serverId()));
         out.add("✓ MTA installed.");
         finish(job, Status.SUCCEEDED, null, out);
+    }
+
+    /** Exact secrets the log scrubber hides: the mailbox password and the DKIM private key (also as one line). */
+    static List<String> secrets(String password, DkimKeyService.Key key) {
+        List<String> out = new ArrayList<>();
+        if (password != null) {
+            out.add(password);
+        }
+        if (key != null) {
+            List<String> body = key.privatePem().lines().filter(l -> !l.startsWith("-----")).toList();
+            out.addAll(body);
+            out.add(String.join("", body));
+        }
+        return out;
     }
 
     private void handToDns(Job job, Server s, String dkim) {
@@ -378,9 +433,12 @@ public class MtaInstallService implements DisposableBean {
             Job last = jdbc.query("select * from mta_installs where server_id = ? order by created_at desc, id desc "
                     + "limit 1", JOB, s.id()).stream().findFirst().orElse(null);
             String why = notReady(s);
-            out.add(new Candidate(s.item().publicId(), s.item().name(), s.item().ip(), s.item().os(),
+            String detected = java.util.Arrays.stream(MtaOs.values()).filter(o -> o.matches(s.osId(), s.osVersion()))
+                    .map(MtaOs::key).findFirst().orElse(null);
+            out.add(new Candidate(s.item().publicId(), s.item().name(), s.item().ip(), s.item().os(), detected,
                     s.item().domain() == null ? null : s.item().domain().name(), s.item().heloHost(), why == null, why,
-                    ts(installed), last == null ? null : last.publicId(), last == null ? null : last.status()));
+                    ts(installed), dkimKeys.has(s.id()), last == null ? null : last.publicId(),
+                    last == null ? null : last.status()));
         }
         return out;
     }
@@ -394,8 +452,8 @@ public class MtaInstallService implements DisposableBean {
     }
 
     private InstallView view(Job j, int logFrom) {
-        List<Step> steps = MtaPlan.steps(new MtaPlan.Input(j.domain(), j.heloHost(), j.webmail(),
-                j.webmailLogin() == null ? "user" : j.webmailLogin(), ""));
+        List<Step> steps = MtaPlan.steps(new MtaPlan.Input(j.os(), j.domain(), j.heloHost(), j.webmail(),
+                j.webmailLogin() == null ? "user" : j.webmailLogin(), "", null));
         List<StepView> views = new ArrayList<>();
         for (int i = 0; i < steps.size(); i++) {
             Step st = steps.get(i);
@@ -414,7 +472,8 @@ public class MtaInstallService implements DisposableBean {
                 .stream().findFirst().orElse(null);
         UUID domainPublicId = j.domainId() == null ? null : jdbc.queryForList("select public_id from domains where "
                 + "id = ?", UUID.class, j.domainId()).stream().findFirst().orElse(null);
-        return new InstallView(j.publicId(), serverPublicId, serverName, j.domain(), j.heloHost(), j.webmail(),
+        return new InstallView(j.publicId(), serverPublicId, serverName, j.domain(), j.heloHost(), j.os().key(),
+                j.os().label(), j.newDkimKey(), j.webmail(),
                 j.webmailLogin(), j.status(), j.stepsDone(), j.stepsTotal(), j.currentStep(), j.error(), views,
                 all.substring(from), all.length(), from, j.dkimSelector(), j.dkimKey(), domainPublicId, j.actorLabel(),
                 j.createdAt(), j.startedAt(), j.finishedAt());

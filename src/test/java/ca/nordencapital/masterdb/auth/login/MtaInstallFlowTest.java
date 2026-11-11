@@ -1,16 +1,25 @@
 package ca.nordencapital.masterdb.auth.login;
 
 import ca.nordencapital.masterdb.mta.MtaInstallService;
+import ca.nordencapital.testsupport.FakeSshServer.Exchange;
 import ca.nordencapital.testsupport.FakeSshServer.Reply;
 import ca.nordencapital.testsupport.NamecheapStub;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.net.http.HttpResponse;
-import java.security.KeyPairGenerator;
+import java.security.KeyFactory;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.RSAPublicKeySpec;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -18,10 +27,13 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Server management job 4: the MTA install as a background job against the
- * fake SSH server: live progress, scrubbed log, DKIM made on the server and
- * handed to the DNS preview flow, restart recovery, permissions.
+ * Install MTA against the fake SSH server, like the old app: the user picks
+ * the OS (default AlmaLinux 9) and a mismatch stops before any change; the
+ * DKIM key is made by MasterDB, pushed in the install script and never shown
+ * or logged; the public key goes to the DNS preview flow; restart recovery,
+ * live progress, permissions.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class MtaInstallFlowTest extends ServerFlowTestBase {
 
     static final String MAILBOX_PASSWORD = "Mailbox-Pass-2026!";
@@ -33,7 +45,6 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
     final CountDownLatch release = new CountDownLatch(1);
     String domain;
     String server;
-    String dkim;
 
     @BeforeEach
     void serverWithDomain() throws Exception {
@@ -46,33 +57,56 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
         });
         assertThat(post("/api/v1/dns/domains/import", "{\"names\":[\"example-one.com\"]}").statusCode()).isEqualTo(200);
         domain = id(get("/api/v1/dns/domains?q=example-one").body());
+        // The fake VPS runs AlmaLinux 9, the default choice.
+        SSH.on("MASTERDB_LOGIN_TEST", 0, "MASTERDB_LOGIN_TEST\nID=\"almalinux\"\nVERSION_ID=\"9.4\"\n"
+                + "PRETTY_NAME=\"AlmaLinux 9.4 (Seafoam Ocelot)\"\nMASTERDB_UID=0\n");
         server = connectedServer("mx1");
         HttpResponse<String> linked = client.send("PUT", "/api/v1/servers/" + server, owner, "{\"name\":\"mx1\","
                 + "\"ip\":\"127.0.0.1\",\"sshPort\":" + SSH.port() + ",\"expiresOn\":\"2027-03-01\",\"domainId\":\""
                 + domain + "\"}");
         assertThat(linked.statusCode()).as(linked.body()).isEqualTo(200);
 
-        KeyPairGenerator rsa = KeyPairGenerator.getInstance("RSA");
-        rsa.initialize(2048);
-        dkim = Base64.getEncoder().encodeToString(rsa.generateKeyPair().getPublic().getEncoded());
-        SSH.on("masterdb-step: preflight", 0, "Operating system: Ubuntu 24.04.1 LTS\nSupported.\n");
-        // apt prints a lot; one line carries a password-looking value, and something prints a private key.
-        SSH.on("masterdb-step: packages", 0, "Reading package lists...\nSetting up postfix (3.8.6-1build2) ...\n"
-                + "debconf: smtp_sasl_password=hunter2-from-apt\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        SSH.on("masterdb-step: preflight", 0, "Operating system: AlmaLinux 9.4 (Seafoam Ocelot)\n"
+                + "Matches the chosen AlmaLinux 9.\n");
+        // dnf prints a lot; one line carries a password-looking value, and something prints a private key.
+        SSH.on("masterdb-step: packages", 0, "Last metadata expiration check: 0:00:01 ago\nInstalled: postfix-3.5.25\n"
+                + "debconf: smtp_sasl_password=hunter2-from-dnf\n-----BEGIN OPENSSH PRIVATE KEY-----\n"
                 + "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n"
                 + "-----END OPENSSH PRIVATE KEY-----\nPackages ready.\n");
-        SSH.on("masterdb-step: dkim-key", 0, "DKIM key made (2048-bit RSA, selector mail).\n");
+        SSH.on("masterdb-step: dkim-key", 0, "DKIM key installed (selector mail).\n");
         SSH.on("masterdb-step: services", 0, "active\nactive\nactive\nMTA services active.\n");
-        SSH.on("masterdb-step: dkim-read", 0, "mail._domainkey\tIN\tTXT\t( \"v=DKIM1; h=sha256; k=rsa; \"\n\t  \"p="
-                + dkim.substring(0, 200) + "\"\n\t  \"" + dkim.substring(200) + "\" )  ; ----- DKIM key mail for "
-                + "example-one.com\n");
-        SSH.on("masterdb-step: webmail", 0, "Setting up roundcube ...\nchpasswd: anna:" + MAILBOX_PASSWORD
+        // Like openssl on the server: the public key of the private key that was really written there.
+        SSH.on("masterdb-step: dkim-check", e -> new Reply(0, "MASTERDB_DKIM_PUBLIC " + publicOfPushedKey() + "\n",
+                null));
+        SSH.on("masterdb-step: webmail", 0, "Installed: roundcubemail\nchpasswd: anna:" + MAILBOX_PASSWORD
                 + " ok\nRoundcube installed; mailbox anna ready.\n");
     }
 
     @AfterEach
     void releaseGates() {
         release.countDown();
+    }
+
+    /** The private key from the last dkim-key script the fake received. */
+    static String pushedPem() {
+        List<Exchange> keySteps = SSH.exchanges().stream().filter(x -> x.has("masterdb-step: dkim-key")).toList();
+        String stdin = keySteps.getLast().stdin();
+        int a = stdin.indexOf("-----BEGIN PRIVATE KEY-----");
+        int b = stdin.indexOf("-----END PRIVATE KEY-----") + "-----END PRIVATE KEY-----".length();
+        return stdin.substring(a, b) + "\n";
+    }
+
+    static String publicOfPushedKey() {
+        try {
+            String body = pushedPem().replaceAll("-----[A-Z ]+-----|\\s", "");
+            KeyFactory rsa = KeyFactory.getInstance("RSA");
+            RSAPrivateCrtKey k = (RSAPrivateCrtKey) rsa.generatePrivate(new PKCS8EncodedKeySpec(
+                    Base64.getDecoder().decode(body)));
+            return Base64.getEncoder().encodeToString(rsa.generatePublic(new RSAPublicKeySpec(k.getModulus(),
+                    k.getPublicExponent())).getEncoded());
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     HttpResponse<String> start(String token, String body) throws Exception {
@@ -111,53 +145,116 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
         }
     }
 
-    static String publicId(String body) {
-        return id(body);
+    String savedPublicKey() {
+        return jdbc.queryForObject("select public_key from mta_dkim_keys", String.class);
     }
 
     @Test
-    void theInstallRunsInTheBackgroundAndHandsDkimToTheDnsPreview() throws Exception {
+    void theDefaultIsAlmaLinux9AndTheAppsKeyGoesToTheDnsPreview(CapturedOutput output) throws Exception {
+        assertThat(get("/api/v1/mta/os-choices").body()).contains("{\"key\":\"almalinux-9\",\"label\":\"AlmaLinux 9\","
+                + "\"isDefault\":true}", "\"key\":\"ubuntu-22.04\"", "\"key\":\"almalinux-8\"");
         assertThat(get("/api/v1/mta/candidates").body()).contains("\"name\":\"mx1\"", "\"ready\":true",
-                "\"domain\":\"example-one.com\"", "\"heloHost\":\"mail.example-one.com\"");
+                "\"detectedOs\":\"almalinux-9\"", "\"dkimKeySaved\":false", "\"heloHost\":\"mail.example-one.com\"");
+        List<String> bodies = new ArrayList<>();
         String job = installNow("");
         String done = finished(job);
-        assertThat(done).contains("\"status\":\"SUCCEEDED\"", "\"stepsDone\":9", "\"stepsTotal\":9",
-                "\"dkimSelector\":\"mail\"", "\"dkimPublicKey\":\"" + dkim + "\"", "\"domain\":\"example-one.com\"",
-                "{\"key\":\"dns\",\"label\":\"Hand the DKIM key to the domain's DNS settings\",\"state\":\"DONE\"}");
+        bodies.add(done);
+        String dkim = savedPublicKey();
+        assertThat(done).contains("\"status\":\"SUCCEEDED\"", "\"os\":\"almalinux-9\"", "\"osLabel\":\"AlmaLinux 9\"",
+                "\"stepsDone\":9", "\"stepsTotal\":9", "\"dkimPublicKey\":\"" + dkim + "\"",
+                "{\"key\":\"dkim-check\",\"label\":\"Check the DKIM key on the server\",\"state\":\"DONE\"}");
+        assertThat(jdbc.queryForObject("select mta_os from servers", String.class)).isEqualTo("almalinux-9");
+
+        // The key was made by MasterDB: 2048-bit RSA, the server got exactly it, in one script on stdin.
+        assertThat(dkim).isEqualTo(publicOfPushedKey()).hasSizeGreaterThan(390);
+        String pem = pushedPem();
+        assertThat(SSH.exchanges()).filteredOn(e -> e.stdin().contains(pem)).hasSize(1)
+                .allMatch(e -> e.has("masterdb-step: dkim-key") && e.command().equals("bash -s"));
+        assertThat(SSH.exchanges()).noneMatch(e -> e.command().contains("PRIVATE KEY"))
+                .noneMatch(e -> e.stdin().contains("opendkim-genkey"));
+        assertThat(SSH.exchanges()).anyMatch(e -> e.stdin().contains("dnf config-manager --set-enabled crb"));
+
         String log = jdbc.queryForObject("select log from mta_installs", String.class);
-        assertThat(log).contains("▶ Step 1 of 9: Check the operating system", "Setting up postfix",
-                "smtp_sasl_password=[hidden]", "[private key hidden]", "▶ Step 9 of 9", "✓ MTA installed.")
-                .doesNotContain("hunter2", "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ", "END OPENSSH");
+        assertThat(log).contains("▶ Step 1 of 9: Check the server runs AlmaLinux 9", "smtp_sasl_password=[hidden]",
+                "[private key hidden]", "The server's DKIM key matches MasterDB's.", "✓ MTA installed.")
+                .doesNotContain("hunter2", "END OPENSSH");
 
-        // Each step ran on the server as its own root script; the key was made there; no private key was sent.
-        assertThat(SSH.exchanges()).filteredOn(e -> e.has("masterdb-step: ")).hasSize(8)
-                .allMatch(e -> e.command().equals("bash -s"));
-        assertThat(SSH.exchanges()).anyMatch(e -> e.stdin().contains("opendkim-genkey -b 2048 -d 'example-one.com'"));
-        assertThat(SSH.exchanges()).noneMatch(e -> e.stdin().contains("PRIVATE KEY"));
-
-        // The public key is now the domain's DKIM setting, and nothing was written at Namecheap.
-        assertThat(get("/api/v1/dns/domains/" + domain + "/dns-settings").body()).contains("\"dkimSelector\":\"mail\"",
-                "\"dkimPublicKey\":\"" + dkim + "\"", "\"mailIp\":\"127.0.0.1\"");
+        // The public key is the domain's DKIM setting; nothing was written at Namecheap yet.
+        bodies.add(get("/api/v1/dns/domains/" + domain + "/dns-settings").body());
+        assertThat(bodies.getLast()).contains("\"dkimSelector\":\"mail\"", "\"dkimPublicKey\":\"" + dkim + "\"");
         assertThat(NamecheapStub.requests("namecheap.domains.dns.setHosts")).isEmpty();
-
-        // Writing DNS is the DNS module's flow: preview (before/after + token) → confirm → snapshot → write.
         HttpResponse<String> preview = get("/api/v1/dns/domains/" + domain + "/records/preview");
-        assertThat(preview.statusCode()).as(preview.body()).isEqualTo(200);
+        bodies.add(preview.body());
         assertThat(preview.body()).contains("{\"change\":\"ADD\",\"managed\":true,\"record\":{\"name\":\"mail._domainkey\","
-                + "\"type\":\"TXT\",\"address\":\"v=DKIM1; k=rsa; p=" + dkim + "\"", "\"address\":\"127.0.0.1\"");
-        String token = DnsFlowTestBase.id(preview.body().replace("\"token\":\"", "\"publicId\":\""));
-        HttpResponse<String> written = post("/api/v1/dns/domains/" + domain + "/records/apply",
-                "{\"token\":\"" + token + "\"}");
-        assertThat(written.statusCode()).as(written.body()).isEqualTo(200);
-        assertThat(written.body()).contains("\"verified\":true");
-        assertThat(NamecheapStub.requests("namecheap.domains.dns.setHosts")).hasSize(1);
-        assertThat(jdbc.queryForObject("select count(*) from dns_snapshots", Integer.class)).isEqualTo(1);
+                + "\"type\":\"TXT\",\"address\":\"v=DKIM1; k=rsa; p=" + dkim + "\"");
 
-        assertThat(jdbc.queryForList("select action from activity_log where action like 'MTA_%' or action = "
-                + "'DNS_SETTINGS_CHANGED' order by id", String.class)).containsExactly("MTA_INSTALL_STARTED",
-                "DNS_SETTINGS_CHANGED", "MTA_INSTALL_FINISHED");
-        assertThat(jdbc.queryForObject("select mta_domain from servers", String.class)).isEqualTo("example-one.com");
-        assertThat(get("/api/v1/mta/installs?serverId=" + server).body()).contains("\"status\":\"SUCCEEDED\"");
+        // The private key is nowhere: API answers, the job row, the activity log, the server log.
+        bodies.add(get("/api/v1/mta/candidates").body());
+        bodies.add(get("/api/v1/mta/installs?serverId=" + server).body());
+        bodies.add(get("/api/v1/servers/" + server).body());
+        bodies.add(get("/api/v1/activity?size=100").body());
+        String stored = jdbc.queryForObject("select private_key_enc from mta_dkim_keys", String.class);
+        assertThat(stored).startsWith("v1:").doesNotContain("PRIVATE");
+        String everything = String.join("\n", bodies) + jdbc.queryForObject("select row_to_json(m)::text from "
+                + "mta_installs m", String.class) + output.getAll();
+        assertThat(everything).doesNotContain("BEGIN PRIVATE KEY", stored);
+        for (String line : pem.lines().filter(l -> !l.startsWith("-----")).toList()) {
+            assertThat(everything).doesNotContain(line);
+        }
+    }
+
+    @Test
+    void aReinstallKeepsTheKeyUnlessANewOneIsAsked() throws Exception {
+        finished(installNow(""));
+        String first = savedPublicKey();
+        assertThat(get("/api/v1/mta/candidates").body()).contains("\"dkimKeySaved\":true");
+
+        assertThat(finished(installNow(""))).contains("\"status\":\"SUCCEEDED\"", "\"newDkimKey\":false");
+        assertThat(savedPublicKey()).isEqualTo(first);
+        assertThat(publicOfPushedKey()).isEqualTo(first);
+
+        assertThat(finished(installNow(",\"newDkimKey\":true"))).contains("\"status\":\"SUCCEEDED\"",
+                "\"newDkimKey\":true");
+        String second = savedPublicKey();
+        assertThat(second).isNotEqualTo(first).isEqualTo(publicOfPushedKey());
+        assertThat(get("/api/v1/dns/domains/" + domain + "/dns-settings").body()).contains(second);
+        assertThat(jdbc.queryForList("select details->>'dkimKey' from activity_log where action = "
+                + "'MTA_INSTALL_STARTED' order by id", String.class)).containsExactly("new", "reused", "new");
+    }
+
+    @Test
+    void anOsMismatchStopsBeforeAnyChange() throws Exception {
+        assertThat(start(owner, "{\"serverId\":\"" + server + "\",\"os\":\"centos-7\"}").statusCode()).isEqualTo(400);
+
+        // What Connect read says AlmaLinux 9: Ubuntu is refused at once, nothing is queued or sent.
+        int before = SSH.exchanges().size();
+        HttpResponse<String> refused = start(owner, "{\"serverId\":\"" + server + "\",\"os\":\"ubuntu-22.04\"}");
+        assertThat(refused.statusCode()).isEqualTo(409);
+        assertThat(refused.body()).contains("OS mismatch: server runs AlmaLinux 9.4 (Seafoam Ocelot), you picked "
+                + "Ubuntu 22.04. Nothing was changed.");
+        assertThat(SSH.exchanges()).hasSize(before);
+        assertThat(jdbc.queryForObject("select count(*) from mta_installs", Integer.class)).isZero();
+
+        // The server was reinstalled since Connect: the first step on the server catches it, and stops there.
+        SSH.on("masterdb-step: preflight", 3, "Operating system: Ubuntu 24.04.1 LTS\nOS mismatch: server runs Ubuntu "
+                + "24.04.1 LTS, you picked AlmaLinux 9.\n");
+        String failed = finished(installNow(""));
+        assertThat(failed).contains("\"status\":\"FAILED\"", "\"stepsDone\":0",
+                "\"error\":\"OS mismatch: server runs Ubuntu 24.04.1 LTS, you picked AlmaLinux 9. Nothing was changed.\"",
+                "{\"key\":\"preflight\",\"label\":\"Check the server runs AlmaLinux 9\",\"state\":\"FAILED\"}");
+        assertThat(SSH.exchanges()).filteredOn(e -> e.has("masterdb-step: ")).extracting(e -> e.stdin().contains(
+                "masterdb-step: preflight")).containsOnly(true);
+        assertThat(jdbc.queryForObject("select mta_installed_at from servers", Object.class)).isNull();
+    }
+
+    @Test
+    void aWrongKeyOnTheServerFailsTheCheck() throws Exception {
+        SSH.on("masterdb-step: dkim-check", 0, "MASTERDB_DKIM_PUBLIC MIIBnotTheSameKey\n");
+        assertThat(finished(installNow(""))).contains("\"status\":\"FAILED\"",
+                "The DKIM key on the server isn't the one MasterDB saved.");
+        SSH.on("masterdb-step: dkim-check", 0, "MASTERDB_DKIM_NO_OPENSSL\n");
+        assertThat(finished(installNow(""))).contains("\"status\":\"SUCCEEDED\"",
+                "openssl isn't installed: the key file is there");
     }
 
     @Test
@@ -171,7 +268,7 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
         assertThat(mid).contains("\"status\":\"RUNNING\"", "\"stepsDone\":6", "\"stepsTotal\":9",
                 "{\"key\":\"opendkim\",\"label\":\"Configure OpenDKIM signing\",\"state\":\"DONE\"}",
                 "{\"key\":\"services\",\"label\":\"Start the services\",\"state\":\"RUNNING\"}",
-                "{\"key\":\"dkim-read\",\"label\":\"Read back the DKIM public key\",\"state\":\"PENDING\"}");
+                "{\"key\":\"dkim-check\",\"label\":\"Check the DKIM key on the server\",\"state\":\"PENDING\"}");
         int length = Integer.parseInt(mid.replaceAll(".*\"logLength\":(\\d+).*", "$1"));
         assertThat(get(path + "?logFrom=" + length).body()).contains("\"log\":\"\"", "\"logFrom\":" + length);
 
@@ -186,7 +283,6 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
 
     @Test
     void aRestartMarksTheJobInterruptedAndItCanBeRunAgain() throws Exception {
-        // The backend died mid-install: the row is still RUNNING and nothing works on it.
         jdbc.update("insert into mta_installs (server_id, domain_id, domain_name, helo_host, status, steps_total, "
                 + "steps_done, current_step, log, created_at, started_at, updated_at) select id, domain_id, "
                 + "'example-one.com', 'mail.example-one.com', 'RUNNING', 9, 3, 'postfix', 'partial\n', now(), now(), "
@@ -204,17 +300,16 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
 
     @Test
     void aFailedStepStopsTheJobWithTheReasonAndARerunFinishesIt() throws Exception {
-        SSH.on("masterdb-step: dkim-key", 1, "opendkim-genkey: command not found\n");
+        SSH.on("masterdb-step: dkim-key", 1, "install: invalid user 'opendkim'\n");
         String failed = finished(installNow(""));
         assertThat(failed).contains("\"status\":\"FAILED\"", "\"stepsDone\":4",
-                "Step \\\"Make the DKIM key on the server\\\" failed (exit code 1)",
-                "{\"key\":\"dkim-key\",\"label\":\"Make the DKIM key on the server\",\"state\":\"FAILED\"}",
-                "opendkim-genkey: command not found");
+                "Step \\\"Install MasterDB's DKIM key\\\" failed (exit code 1)",
+                "{\"key\":\"dkim-key\",\"label\":\"Install MasterDB's DKIM key\",\"state\":\"FAILED\"}",
+                "invalid user 'opendkim'");
         assertThat(jdbc.queryForObject("select mta_installed_at from servers", Object.class)).isNull();
 
-        SSH.on("masterdb-step: dkim-key", 0, "DKIM key already there: kept.\n");
+        SSH.on("masterdb-step: dkim-key", 0, "DKIM key installed (selector mail).\n");
         assertThat(finished(installNow(""))).contains("\"status\":\"SUCCEEDED\"");
-        // Running it again on a server that has an MTA is an edit.
         String creator = member("MTA:CREATE");
         assertThat(start(creator, "{\"serverId\":\"" + server + "\"}").statusCode()).isEqualTo(403);
     }
@@ -231,7 +326,6 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
                 + MAILBOX_PASSWORD + "\""));
         assertThat(done).contains("\"status\":\"SUCCEEDED\"", "\"stepsTotal\":10", "\"webmailLogin\":\"anna\"",
                 "chpasswd: anna:[hidden] ok").doesNotContain(MAILBOX_PASSWORD);
-        // It went to the server once, inside the script on stdin (never on a command line).
         assertThat(SSH.exchanges()).filteredOn(e -> e.stdin().contains(MAILBOX_PASSWORD)).hasSize(1)
                 .allMatch(e -> e.has("masterdb-step: webmail") && !e.command().contains(MAILBOX_PASSWORD));
         String everything = String.join("|", jdbc.queryForList("select row_to_json(m)::text from mta_installs m",
@@ -242,7 +336,9 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
 
     @Test
     void notReadyServersAreRefusedWithTheReason() throws Exception {
-        String bare = addServerAt("bare", 1);
+        HttpResponse<String> created = post("/api/v1/servers", "{\"name\":\"bare\",\"ip\":\"127.0.0.1\","
+                + "\"sshPort\":1,\"expiresOn\":\"2027-03-01\"}");
+        String bare = id(created.body());
         assertThat(get("/api/v1/mta/candidates").body()).contains("\"name\":\"bare\"", "\"ready\":false",
                 "Connect to this server first");
         HttpResponse<String> res = start(owner, "{\"serverId\":\"" + bare + "\"}");
@@ -254,17 +350,12 @@ class MtaInstallFlowTest extends ServerFlowTestBase {
     void permissionsAreChecked() throws Exception {
         String none = member("SERVERS:VIEW");
         assertThat(client.send("GET", "/api/v1/mta/candidates", none, null).statusCode()).isEqualTo(403);
+        assertThat(client.send("GET", "/api/v1/mta/os-choices", none, null).statusCode()).isEqualTo(403);
         assertThat(start(none, "{\"serverId\":\"" + server + "\"}").statusCode()).isEqualTo(403);
         String viewer = member("MTA:VIEW");
         assertThat(client.send("GET", "/api/v1/mta/candidates", viewer, null).statusCode()).isEqualTo(200);
         assertThat(start(viewer, "{\"serverId\":\"" + server + "\"}").statusCode()).isEqualTo(403);
         assertThat(jdbc.queryForObject("select count(*) from mta_installs", Integer.class)).isZero();
-    }
-
-    String addServerAt(String name, int port) throws Exception {
-        HttpResponse<String> res = post("/api/v1/servers", "{\"name\":\"" + name + "\",\"ip\":\"127.0.0.1\","
-                + "\"sshPort\":" + port + ",\"expiresOn\":\"2027-03-01\"}");
-        assertThat(res.statusCode()).as(res.body()).isEqualTo(201);
-        return id(res.body());
+        assertThat(jdbc.queryForObject("select count(*) from mta_dkim_keys", Integer.class)).isZero();
     }
 }

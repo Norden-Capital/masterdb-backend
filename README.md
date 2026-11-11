@@ -344,8 +344,18 @@ Roundcube webmail with one mailbox, on Ubuntu 22.04 / 24.04 or AlmaLinux 8 / 9 /
   the server's HELO host, Postfix settings (`postconf -e`), DKIM key, OpenDKIM config, start
   services, [webmail], read back the DKIM public key, hand it to DNS. Progress is
   `stepsDone / stepsTotal` exactly as finished; no estimate.
-- **DKIM key made ON the server** (`opendkim-genkey -b 2048`, only if none exists). Only the
-  public key is read back (from `mail.txt`); MasterDB never holds the private key.
+- **The user picks the OS** (`os`: ubuntu-22.04, ubuntu-24.04, almalinux-8, almalinux-9 (default),
+  almalinux-10; `GET /api/v1/mta/os-choices`), as in the old app. The start is refused when the
+  OS read at Connect differs, and the first step checks `/etc/os-release` on the server: a
+  mismatch stops with "OS mismatch: server runs X, you picked Y" before anything changes.
+  Packages per OS like the old script (AlmaLinux 8 enables powertools, 9 and 10 crb). MasterDB
+  never installs the OS itself.
+- **DKIM key made by MasterDB** (`mta/DkimKeyService`, V22 `mta_dkim_keys`): 2048-bit RSA, the
+  private key a PKCS#8 PEM encrypted with `ENCRYPTION_KEY` (context `dkim:<server>:<domain>`),
+  written to the server inside the install script on stdin (never a command line), never
+  returned, logged or in the install log (the scrubber also hides its exact lines). A later
+  step checks with openssl that the server's key is the saved one. A re-install reuses the key
+  unless `newDkimKey` is set (or the domain changed).
 - **DNS is never written silently**: the public key becomes the domain's DKIM setting
   (activity `DNS_SETTINGS_CHANGED`), the domain's A/MX/SPF already use the linked server's IP,
   and writing goes through the DNS module's preview → confirm → snapshot → write.
@@ -357,7 +367,8 @@ Roundcube webmail with one mailbox, on Ubuntu 22.04 / 24.04 or AlmaLinux 8 / 9 /
 | Call | Permission |
 | --- | --- |
 | `GET /api/v1/mta/candidates` → servers with `ready` / `reason` and their last install | MTA:VIEW |
-| `POST /api/v1/mta/installs` `{serverId, webmail?, webmailLogin?, webmailPassword?}` → 202 job | MTA:CREATE (MTA:EDIT too if the server already has an MTA) |
+| `GET /api/v1/mta/os-choices` | MTA:VIEW |
+| `POST /api/v1/mta/installs` `{serverId, os?, newDkimKey?, webmail?, webmailLogin?, webmailPassword?}` → 202 job | MTA:CREATE (MTA:EDIT too if the server already has an MTA) |
 | `GET /api/v1/mta/installs/{id}?logFrom=n` → status, steps, `stepsDone/stepsTotal`, log from `n`, `logLength`, DKIM public key | MTA:VIEW |
 | `GET /api/v1/mta/installs?serverId=` → the server's last 20 installs | MTA:VIEW |
 

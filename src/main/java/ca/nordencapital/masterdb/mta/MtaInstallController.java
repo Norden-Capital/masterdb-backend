@@ -37,8 +37,20 @@ public class MtaInstallController {
         this.service = service;
     }
 
-    public record InstallRequest(UUID serverId, Boolean webmail, @Size(max = 64) String webmailLogin,
-            @Size(max = 400) String webmailPassword) {
+    public record InstallRequest(UUID serverId, @Size(max = 40) String os, Boolean newDkimKey, Boolean webmail,
+            @Size(max = 64) String webmailLogin, @Size(max = 400) String webmailPassword) {
+        @Override
+        public String toString() {
+            return "InstallRequest[" + serverId + ", " + os + "]";
+        }
+    }
+
+    @Operation(summary = "OS choices", description = "The systems the install supports, as in the old app; "
+            + "`isDefault` marks AlmaLinux 9.")
+    @RequiresPermission(module = Module.MTA, action = Action.VIEW)
+    @GetMapping("/os-choices")
+    public List<MtaInstallService.OsChoice> osChoices() {
+        return MtaInstallService.osChoices();
     }
 
     @Operation(summary = "Servers for Install MTA", description = "Every server with whether it can get an MTA now "
@@ -51,7 +63,9 @@ public class MtaInstallController {
     }
 
     @Operation(summary = "Start an MTA install", description = "202 with the job; it runs in the background "
-            + "(poll it). Postfix, Dovecot, OpenDKIM (key made on the server, selector mail), optional Roundcube "
+            + "(poll it). `os` (default almalinux-9) must match the server's /etc/os-release, otherwise nothing is "
+            + "changed. Postfix, Dovecot, OpenDKIM (2048-bit key made by MasterDB and reused unless `newDkimKey`, "
+            + "selector mail), optional Roundcube "
             + "webmail with one mailbox (the password is used once and never stored). A server that already has an "
             + "MTA needs MTA:EDIT to run it again. 409 MTA_INSTALL_RUNNING if one is running, 409 SERVER_NOT_READY "
             + "with the reason.")
@@ -60,7 +74,8 @@ public class MtaInstallController {
     public ResponseEntity<InstallView> start(@AuthenticationPrincipal AuthPrincipal caller,
             @Validated @RequestBody InstallRequest body) {
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(service.start(caller, new StartRequest(body.serverId(),
-                Boolean.TRUE.equals(body.webmail()), body.webmailLogin(), body.webmailPassword())));
+                body.os(), Boolean.TRUE.equals(body.newDkimKey()), Boolean.TRUE.equals(body.webmail()),
+                body.webmailLogin(), body.webmailPassword())));
     }
 
     @Operation(summary = "One install, live", description = "Status, steps done of total, each step's state and "

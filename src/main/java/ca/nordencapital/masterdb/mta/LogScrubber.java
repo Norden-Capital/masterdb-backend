@@ -23,7 +23,9 @@ public final class LogScrubber {
     private boolean inKey;
 
     public LogScrubber(Collection<String> secrets) {
-        this.secrets = secrets.stream().filter(s -> s != null && s.length() >= 4).toList();
+        // Longest first, so a secret that contains another is hidden whole.
+        this.secrets = secrets.stream().filter(s -> s != null && s.length() >= 4)
+                .sorted(java.util.Comparator.comparingInt(String::length).reversed()).toList();
     }
 
     /** The line to keep, or null to drop it (inside a private key block). */

@@ -47,7 +47,7 @@ public final class FakeSshServer implements AutoCloseable {
     public record Reply(int exit, String output, CountDownLatch gate) {
     }
 
-    private record Rule(Predicate<Exchange> when, Reply reply) {
+    private record Rule(Predicate<Exchange> when, java.util.function.Function<Exchange, Reply> reply) {
     }
 
     private final SshServer server;
@@ -120,6 +120,12 @@ public final class FakeSshServer implements AutoCloseable {
     }
 
     public FakeSshServer on(String marker, Reply reply) {
+        rules.addFirst(new Rule(e -> e.has(marker), e -> reply));
+        return this;
+    }
+
+    /** Answers with a reply built from the command (and what came before it). Later rules win. */
+    public FakeSshServer on(String marker, java.util.function.Function<Exchange, Reply> reply) {
         rules.addFirst(new Rule(e -> e.has(marker), reply));
         return this;
     }
@@ -131,7 +137,7 @@ public final class FakeSshServer implements AutoCloseable {
 
     /** Runs {@code action} when a command with this marker arrives (e.g. "the key was added"). */
     public FakeSshServer whenRun(String marker, Runnable action) {
-        effects.add(new Rule(e -> e.has(marker), new Reply(0, "", null)));
+        effects.add(new Rule(e -> e.has(marker), e -> new Reply(0, "", null)));
         effectActions.add(action);
         return this;
     }
@@ -209,7 +215,7 @@ public final class FakeSshServer implements AutoCloseable {
                 Reply reply = new Reply(0, "", null);
                 for (Rule r : new ArrayList<>(rules)) {
                     if (r.when().test(e)) {
-                        reply = r.reply();
+                        reply = r.reply().apply(e);
                         break;
                     }
                 }

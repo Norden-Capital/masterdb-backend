@@ -3,71 +3,103 @@ package ca.nordencapital.masterdb.mta;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * The MTA install, ported from the old app's MtaPlans.mtaScript (Postfix,
  * Dovecot IMAP, OpenDKIM with selector "mail", Roundcube as an option), split
- * into steps that each run as their own root script and are safe to repeat:
- * packages already installed stay, settings are set (not appended), the DKIM
- * key is made only if it does not exist yet. Two changes from the old app:
- * the DKIM key is generated ON the server (opendkim-genkey) instead of in the
- * app, and only its public key is read back; Ubuntu installs never prompt.
+ * into steps that each run as their own root script and are safe to repeat.
+ * As in the old app: the user picks the OS and the first step stops with
+ * "OS mismatch" (changing nothing) if the server runs another one; packages
+ * are per OS (AlmaLinux 8 enables powertools, 9 and 10 crb); and the DKIM key
+ * is made by MasterDB and written to the server in the install script. Ubuntu
+ * installs never prompt.
  *
  * <p>Every value put into a script is checked first: host and domain names
- * by the server/domain rules, the mailbox login by {@link #LOGIN}, and the
- * mailbox password is single-quoted (and scrubbed from the log).
+ * by {@link #NAME}, the mailbox login by {@link #LOGIN}, the key must be a PEM
+ * private key; the mailbox password is single-quoted. Secrets (the DKIM
+ * private key, the mailbox password) are only ever in a script sent on stdin,
+ * never on a command line, and are scrubbed from the log.
  */
 public final class MtaPlan {
 
     public static final String SELECTOR = "mail";
     public static final Pattern LOGIN = Pattern.compile("[a-z][a-z0-9_.-]{0,31}");
     static final Pattern NAME = Pattern.compile("[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?");
+    static final Pattern PEM = Pattern.compile("-----BEGIN PRIVATE KEY-----\n[A-Za-z0-9+/=\n]+-----END PRIVATE KEY-----\n");
     static final String MARKER = "# masterdb-step: ";
+    static final String MISMATCH = "OS mismatch:";
 
     public record Step(String key, String label, String script, Duration timeout) {
         /** Done by the backend, not on the server. */
         public boolean local() {
             return script == null;
         }
+
+        @Override
+        public String toString() {
+            return "Step[" + key + "]";
+        }
     }
 
-    /** What to install: the server's linked domain and HELO host; webmail is optional. */
-    public record Input(String domain, String heloHost, boolean webmail, String webmailLogin, String webmailPassword) {
+    /**
+     * What to install. {@code dkimPrivatePem} may be null only to list the
+     * steps (job view); an install always has it.
+     */
+    public record Input(MtaOs os, String domain, String heloHost, boolean webmail, String webmailLogin,
+            String webmailPassword, String dkimPrivatePem) {
+        @Override
+        public String toString() {
+            return "Input[" + os.key() + ", " + domain + "]";
+        }
     }
 
     private MtaPlan() {
     }
 
     public static List<Step> steps(Input in) {
+        MtaOs os = in.os();
         String d = checked(in.domain());
         String h = checked(in.heloHost());
         String keys = "/etc/opendkim/keys/" + d;
+        String pem = in.dkimPrivatePem() == null ? "" : in.dkimPrivatePem();
+        if (in.dkimPrivatePem() != null && !PEM.matcher(pem).matches()) {
+            throw new IllegalArgumentException("not a PEM private key");
+        }
         List<Step> out = new ArrayList<>();
-        out.add(new Step("preflight", "Check the operating system", script("preflight", """
+        String versionTest = os.ubuntu() ? "[ \"$VERSION_ID\" = '" + os.version() + "' ]"
+                : "[ \"${VERSION_ID%%.*}\" = '" + os.version() + "' ]";
+        out.add(new Step("preflight", "Check the server runs " + os.label(), script("preflight", """
+                [ "$(id -u)" -eq 0 ] || { echo 'Run as root'; exit 1; }
                 . /etc/os-release
-                echo "Operating system: $PRETTY_NAME"
-                case "$ID:$VERSION_ID" in
-                  ubuntu:22.04|ubuntu:24.04|almalinux:8*|almalinux:9*|almalinux:10*) echo "Supported." ;;
-                  *) echo "Unsupported: the MTA install supports Ubuntu 22.04/24.04 and AlmaLinux 8/9/10."; exit 3 ;;
-                esac
-                """), Duration.ofMinutes(1)));
-        out.add(new Step("packages", "Install Postfix, Dovecot and OpenDKIM", script("packages", """
-                . /etc/os-release
-                if [ "$ID" = ubuntu ]; then
-                  export DEBIAN_FRONTEND=noninteractive
-                  echo "postfix postfix/mailname string %1$s" | debconf-set-selections
-                  echo "postfix postfix/main_mailer_type string 'Internet Site'" | debconf-set-selections
-                  apt-get -o DPkg::Lock::Timeout=300 update -q
-                  apt-get -o DPkg::Lock::Timeout=300 install -y -q postfix dovecot-imapd opendkim opendkim-tools
+                echo "Operating system: ${PRETTY_NAME:-$ID $VERSION_ID}"
+                if [ "$ID" = '%1$s' ] && %2$s; then
+                  echo "Matches the chosen %3$s."
                 else
-                  dnf install -y -q epel-release dnf-plugins-core
-                  case "$VERSION_ID" in 8*) dnf config-manager --set-enabled powertools ;; *) dnf config-manager --set-enabled crb ;; esac
-                  dnf install -y -q postfix dovecot opendkim opendkim-tools
+                  echo "%4$s server runs ${PRETTY_NAME:-$ID $VERSION_ID}, you picked %3$s."
+                  exit 3
                 fi
-                echo "Packages ready."
-                """.formatted(d)), Duration.ofMinutes(20)));
+                """.formatted(os.id(), versionTest, os.label(), MISMATCH)), Duration.ofMinutes(1)));
+        String packages;
+        if (os.ubuntu()) {
+            packages = """
+                    export DEBIAN_FRONTEND=noninteractive
+                    echo "postfix postfix/mailname string %1$s" | debconf-set-selections
+                    echo "postfix postfix/main_mailer_type string 'Internet Site'" | debconf-set-selections
+                    apt-get -o DPkg::Lock::Timeout=300 update -q
+                    apt-get -o DPkg::Lock::Timeout=300 install -y -q postfix dovecot-imapd opendkim opendkim-tools
+                    echo "Packages ready."
+                    """.formatted(d);
+        } else {
+            packages = """
+                    dnf install -y -q epel-release dnf-plugins-core
+                    dnf config-manager --set-enabled %1$s
+                    dnf install -y -q postfix dovecot opendkim
+                    echo "Packages ready."
+                    """.formatted(os.version().equals("8") ? "powertools" : "crb");
+        }
+        out.add(new Step("packages", "Install Postfix, Dovecot and OpenDKIM", script("packages", packages),
+                Duration.ofMinutes(20)));
         out.add(new Step("hostname", "Set the host name to " + h, script("hostname", """
                 hostnamectl set-hostname '%1$s'
                 echo "Host name: $(hostname)"
@@ -83,17 +115,17 @@ public final class MtaPlan {
                 postconf -e 'home_mailbox = Maildir/'
                 echo "Postfix configured for %1$s."
                 """.formatted(d, h)), Duration.ofMinutes(2)));
-        out.add(new Step("dkim-key", "Make the DKIM key on the server", script("dkim-key", """
+        // The key goes in through the script on stdin (never a command line), into a temp file first.
+        out.add(new Step("dkim-key", "Install MasterDB's DKIM key", script("dkim-key", """
                 install -d -m 0750 -o opendkim -g opendkim '%1$s'
-                if [ -s '%1$s/%2$s.private' ]; then
-                  echo "DKIM key already there: kept."
-                else
-                  opendkim-genkey -b 2048 -d '%3$s' -D '%1$s' -s %2$s
-                  echo "DKIM key made (2048-bit RSA, selector %2$s)."
-                fi
-                chown opendkim:opendkim '%1$s/%2$s.private' '%1$s/%2$s.txt'
-                chmod 0600 '%1$s/%2$s.private'
-                """.formatted(keys, SELECTOR, d)), Duration.ofMinutes(2)));
+                umask 077
+                cat > '%1$s/%2$s.private.tmp' <<'MASTERDB_DKIM_KEY'
+                %3$sMASTERDB_DKIM_KEY
+                chown opendkim:opendkim '%1$s/%2$s.private.tmp'
+                chmod 0600 '%1$s/%2$s.private.tmp'
+                mv -f '%1$s/%2$s.private.tmp' '%1$s/%2$s.private'
+                echo "DKIM key installed (selector %2$s)."
+                """.formatted(keys, SELECTOR, pem)), Duration.ofMinutes(1)));
         out.add(new Step("opendkim", "Configure OpenDKIM signing", script("opendkim", """
                 cat > /etc/opendkim.conf <<'MASTERDB_DKIM_CONFIG'
                 Syslog yes
@@ -127,31 +159,60 @@ public final class MtaPlan {
                     .contains(login)) {
                 throw new IllegalArgumentException("webmail login");
             }
-            out.add(new Step("webmail", "Install Roundcube webmail and the mailbox", script("webmail", """
-                    . /etc/os-release
-                    if [ "$ID" = ubuntu ]; then
-                      export DEBIAN_FRONTEND=noninteractive
-                      echo "roundcube-core roundcube/dbconfig-install boolean true" | debconf-set-selections
-                      echo "roundcube-core roundcube/database-type select sqlite3" | debconf-set-selections
-                      apt-get -o DPkg::Lock::Timeout=300 install -y -q apache2 libapache2-mod-php roundcube roundcube-sqlite3 certbot python3-certbot-apache
-                      a2enconf roundcube || true
-                      systemctl restart apache2
-                    else
-                      dnf install -y -q httpd php php-fpm roundcubemail certbot python3-certbot-apache
-                      systemctl enable --now httpd php-fpm
-                    fi
+            String webmailPackages = os.ubuntu() ? """
+                    export DEBIAN_FRONTEND=noninteractive
+                    echo "roundcube-core roundcube/dbconfig-install boolean true" | debconf-set-selections
+                    echo "roundcube-core roundcube/database-type select sqlite3" | debconf-set-selections
+                    apt-get -o DPkg::Lock::Timeout=300 install -y -q apache2 libapache2-mod-php roundcube roundcube-sqlite3 dovecot-imapd certbot python3-certbot-apache
+                    a2enconf roundcube || true
+                    systemctl restart apache2
+                    """ : """
+                    dnf install -y -q epel-release
+                    dnf install -y -q httpd php php-fpm roundcubemail dovecot certbot python3-certbot-apache
+                    systemctl enable --now httpd php-fpm
+                    """;
+            out.add(new Step("webmail", "Install Roundcube webmail and the mailbox", script("webmail",
+                    webmailPackages + """
                     id '%1$s' >/dev/null 2>&1 || useradd -m '%1$s'
                     printf '%%s\\n' %2$s | chpasswd
                     install -d -m 0700 -o '%1$s' -g '%1$s' '/home/%1$s/Maildir'
                     systemctl enable --now dovecot
                     echo "Roundcube installed; mailbox %1$s ready. Point webmail.%3$s at this server and add HTTPS before use."
-                    """.formatted(login, shellQuote(login + ":" + in.webmailPassword()), d)), Duration.ofMinutes(20)));
+                    """.formatted(login, shellQuote(login + ":" + nullToEmpty(in.webmailPassword())), d)),
+                    Duration.ofMinutes(20)));
         }
-        out.add(new Step("dkim-read", "Read back the DKIM public key", script("dkim-read", """
-                cat '%1$s/%2$s.txt'
+        out.add(new Step("dkim-check", "Check the DKIM key on the server", script("dkim-check", """
+                test -s '%1$s/%2$s.private'
+                if command -v openssl >/dev/null 2>&1; then
+                  printf 'MASTERDB_DKIM_PUBLIC %%s\\n' "$(openssl pkey -in '%1$s/%2$s.private' -pubout -outform DER 2>/dev/null | base64 | tr -d '\\n')"
+                else
+                  echo MASTERDB_DKIM_NO_OPENSSL
+                fi
                 """.formatted(keys, SELECTOR)), Duration.ofMinutes(1)));
         out.add(new Step("dns", "Hand the DKIM key to the domain's DNS settings", null, Duration.ofSeconds(30)));
         return out;
+    }
+
+    /**
+     * What the check step says: the public key the server derives from its
+     * private key, "" when openssl isn't there to tell, null when unreadable.
+     */
+    static String serverPublicKey(String output) {
+        for (String line : output.split("\\R")) {
+            String l = line.trim();
+            if (l.equals("MASTERDB_DKIM_NO_OPENSSL")) {
+                return "";
+            }
+            if (l.startsWith("MASTERDB_DKIM_PUBLIC ")) {
+                return l.substring(21).trim();
+            }
+        }
+        return null;
+    }
+
+    /** The "OS mismatch: ..." line of the first step's output, if any. */
+    static String mismatch(String output) {
+        return output.lines().map(String::trim).filter(l -> l.startsWith(MISMATCH)).findFirst().orElse(null);
     }
 
     private static String script(String key, String body) {
@@ -169,29 +230,7 @@ public final class MtaPlan {
         return "'" + v.replace("'", "'\\''") + "'";
     }
 
-    private static final Pattern QUOTED = Pattern.compile("\"((?:[^\"\\\\]|\\\\.)*)\"");
-    private static final Pattern P = Pattern.compile("(?:^|;)\\s*p=([A-Za-z0-9+/=\\s]+)");
-
-    /**
-     * The public key from opendkim-genkey's mail.txt
-     * ({@code mail._domainkey IN TXT ( "v=DKIM1; h=sha256; k=rsa; " "p=MIIB..." "...IDAQAB" )}),
-     * or null if it isn't there.
-     */
-    public static String dkimPublicKey(String txt) {
-        if (txt == null) {
-            return null;
-        }
-        StringBuilder joined = new StringBuilder();
-        Matcher q = QUOTED.matcher(txt);
-        while (q.find()) {
-            joined.append(q.group(1));
-        }
-        String record = joined.isEmpty() ? txt : joined.toString();
-        Matcher p = P.matcher(record);
-        if (!p.find()) {
-            return null;
-        }
-        String key = p.group(1).replaceAll("\\s", "");
-        return key.length() >= 64 && key.matches("[A-Za-z0-9+/]+={0,2}") ? key : null;
+    private static String nullToEmpty(String v) {
+        return v == null ? "" : v;
     }
 }
