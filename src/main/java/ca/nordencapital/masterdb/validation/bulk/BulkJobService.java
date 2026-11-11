@@ -352,6 +352,63 @@ public class BulkJobService {
         summaries.refreshLater(j.listId());
     }
 
+    /** A job left out of a bulk delete, and why. */
+    public record Skipped(UUID publicId, String name, String reason) {
+    }
+
+    /** What a bulk delete did: how many went, which were skipped (running), which ids don't exist. */
+    public record DeleteResult(int deleted, List<Skipped> skipped, List<UUID> notFound) {
+    }
+
+    /**
+     * Deletes several jobs with their results (exports are made from them, so
+     * they go too). Running or preparing jobs are skipped and reported, never
+     * deleted. Each deleted job is logged.
+     */
+    public DeleteResult deleteMany(AuthPrincipal caller, List<UUID> ids) {
+        if (ids == null || ids.isEmpty()) {
+            throw BadRequestException.validation("ids", "choose at least one job");
+        }
+        Set<UUID> distinct = new LinkedHashSet<>(ids);
+        if (distinct.size() > 100) {
+            throw BadRequestException.validation("ids", "at most 100 jobs at a time");
+        }
+        List<Skipped> skipped = new ArrayList<>();
+        List<UUID> notFound = new ArrayList<>();
+        List<Job> gone = new ArrayList<>();
+        for (UUID id : distinct) {
+            List<Job> found = jdbc.query("select * from validation_jobs where public_id = ?", JOB, id);
+            if (found.isEmpty()) {
+                notFound.add(id);
+                continue;
+            }
+            Job j = found.getFirst();
+            if (j.status() == Status.RUNNING || j.status() == Status.PREPARING || runner.isRunning(j.id())) {
+                skipped.add(new Skipped(j.publicId(), j.name(), j.status() == Status.PREPARING
+                        ? "It is still preparing." : "It is running: stop it first."));
+                continue;
+            }
+            gone.add(j);
+        }
+        int[] deleted = {0};
+        tx.executeWithoutResult(s -> {
+            for (Job j : gone) {
+                // Only if it is still not running (it may have been resumed meanwhile).
+                int n = jdbc.update("delete from validation_jobs where id = ? and status not in ('RUNNING', 'PREPARING')",
+                        j.id());
+                if (n == 1) {
+                    deleted[0]++;
+                    activity.record(ActivityAction.VALIDATION_JOB_DELETED, Party.of(caller), Party.label(j.name()),
+                            Map.of("job", j.publicId().toString(), "total", j.total(), "bulk", true));
+                } else {
+                    skipped.add(new Skipped(j.publicId(), j.name(), "It was started again meanwhile."));
+                }
+            }
+        });
+        gone.stream().map(Job::listId).filter(java.util.Objects::nonNull).distinct().forEach(summaries::refreshLater);
+        return new DeleteResult(deleted[0], skipped, notFound);
+    }
+
     private List<Server> currentServers(long jobId) {
         List<UUID> ids = jdbc.queryForList("select s.public_id from validation_job_servers js join servers s on "
                 + "s.id = js.server_id where js.job_id = ? order by s.id", UUID.class, jobId);
@@ -376,11 +433,36 @@ public class BulkJobService {
     }
 
     public PageResponse<JobView> list(Status status, Pageable pageable) {
-        String where = status == null ? "" : " where status = '" + status.name() + "'";
-        Long total = jdbc.queryForObject("select count(*) from validation_jobs" + where, Long.class);
-        List<JobView> items = jdbc.query("select * from validation_jobs" + where
-                        + " order by created_at desc, id desc limit ? offset ?", JOB, pageable.getPageSize(),
-                pageable.getOffset()).stream().map(j -> view(j, false)).toList();
+        return list(status, null, pageable);
+    }
+
+    /**
+     * Jobs, newest first. {@code q} (any case) matches the job name, the name of
+     * the list it validates, or its id.
+     */
+    public PageResponse<JobView> list(Status status, String q, Pageable pageable) {
+        List<Object> args = new ArrayList<>();
+        List<String> parts = new ArrayList<>();
+        if (status != null) {
+            parts.add("j.status = ?");
+            args.add(status.name());
+        }
+        if (q != null && !q.isBlank()) {
+            String like = "%" + q.trim().toLowerCase(java.util.Locale.ROOT).replace("\\", "\\\\")
+                    .replace("%", "\\%").replace("_", "\\_") + "%";
+            parts.add("(lower(j.name) like ? escape '\\' or lower(coalesce(l.name, '')) like ? escape '\\' "
+                    + "or j.public_id::text like ? escape '\\')");
+            args.add(like);
+            args.add(like);
+            args.add(like);
+        }
+        String from = " from validation_jobs j left join lists l on l.id = j.list_id"
+                + (parts.isEmpty() ? "" : " where " + String.join(" and ", parts));
+        Long total = jdbc.queryForObject("select count(*)" + from, Long.class, args.toArray());
+        args.add(pageable.getPageSize());
+        args.add(pageable.getOffset());
+        List<JobView> items = jdbc.query("select j.*" + from + " order by j.created_at desc, j.id desc limit ? offset ?",
+                JOB, args.toArray()).stream().map(j -> view(j, false)).toList();
         long count = total == null ? 0 : total;
         int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
         return new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), count, pages);

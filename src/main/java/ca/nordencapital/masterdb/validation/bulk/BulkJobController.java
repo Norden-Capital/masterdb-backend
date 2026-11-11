@@ -66,8 +66,8 @@ public class BulkJobController {
     @RequiresPermission(module = Module.VALIDATION, action = Action.VIEW)
     @GetMapping
     public PageResponse<JobView> list(@RequestParam(required = false) Status status,
-            @ParameterObject PageParams params) {
-        return service.list(status, params.toPageable(Set.of()));
+            @RequestParam(required = false) @Size(max = 200) String q, @ParameterObject PageParams params) {
+        return service.list(status, q, params.toPageable(Set.of()));
     }
 
     @Operation(summary = "One job, live", description = "Counters (pending + the six categories = total), what "
@@ -100,6 +100,19 @@ public class BulkJobController {
     public JobView retry(@AuthenticationPrincipal AuthPrincipal caller, @PathVariable UUID id,
             @Validated @RequestBody(required = false) ServersRequest body) {
         return service.retryUnknown(caller, id, body == null ? null : body.serverIds());
+    }
+
+    public record DeleteManyRequest(@Size(max = 100) List<UUID> ids) {
+    }
+
+    @Operation(summary = "Delete several jobs", description = "With their results and exports. Running or preparing "
+            + "jobs are skipped and listed in `skipped` with the reason, never deleted; unknown ids are listed in "
+            + "`notFound`. At most 100 ids. Each deleted job is logged.")
+    @RequiresPermission(module = Module.VALIDATION, action = Action.DELETE)
+    @PostMapping("/delete")
+    public BulkJobService.DeleteResult deleteMany(@AuthenticationPrincipal AuthPrincipal caller,
+            @Validated @RequestBody DeleteManyRequest body) {
+        return service.deleteMany(caller, body.ids());
     }
 
     @Operation(summary = "Delete a job", description = "With its results. Not while it runs.")

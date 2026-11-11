@@ -427,9 +427,10 @@ restart frees the claims of the old workers and resumes every RUNNING job. A ser
 | --- | --- |
 | `POST /api/v1/validation/jobs` `{name?, emails, serverIds}` → 201 | VALIDATION:RUN |
 | `POST /api/v1/validation/jobs` `{name?, listId, part?, serverIds}` → 201 (a list or one part, no size limit) | VALIDATION:RUN + LISTS:RUN |
-| `GET /api/v1/validation/jobs?status=` / `GET …/{id}` (counters, servers with checked / state / message, checks per minute) | VALIDATION:VIEW |
+| `GET /api/v1/validation/jobs?status=&q=` (`q`: job name, list name or job id, any case) / `GET …/{id}` (counters, servers with checked / state / message, checks per minute) | VALIDATION:VIEW |
 | `POST …/{id}/stop`, `…/resume` `{serverIds?}`, `…/retry-unknown` `{serverIds?}` | VALIDATION:RUN |
 | `DELETE …/{id}` (not while running) | VALIDATION:DELETE |
+| `POST …/jobs/delete` `{ids}` (at most 100): deletes the finished / stopped ones with their results and exports; running or preparing ones are skipped and listed in `skipped` with the reason, unknown ids in `notFound`; each deleted job is logged | VALIDATION:DELETE |
 
 Activity: `VALIDATION_JOB_STARTED`, `_STOPPED`, `_RESUMED`, `_RETRIED`, `_FINISHED`, `_DELETED`.
 
