@@ -64,6 +64,7 @@ public class NamecheapClient {
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     }
 
+    /** The default client IP (an account without its own). */
     public String clientIp() {
         return properties.clientIp();
     }
@@ -199,10 +200,11 @@ public class NamecheapClient {
         field(body, "ApiUser", credentials.apiUser());
         field(body, "ApiKey", credentials.apiKey());
         field(body, "UserName", credentials.username());
-        field(body, "ClientIp", properties.clientIp());
+        field(body, "ClientIp", credentials.clientIp());
         field(body, "Command", command);
         params.forEach((k, v) -> field(body, k, v));
-        HttpRequest request = HttpRequest.newBuilder(URI.create(properties.baseUrl()))
+        String endpoint = credentials.sandbox() ? properties.sandboxUrl() : properties.baseUrl();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(endpoint))
                 .timeout(properties.timeout())
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .header("User-Agent", "masterdb-backend")
@@ -232,13 +234,15 @@ public class NamecheapClient {
         }
         Element root = parse(raw).getDocumentElement();
         if (!"OK".equalsIgnoreCase(root.getAttribute("Status"))) {
-            throw error(root, credentials.apiKey(), command);
+            throw error(root, credentials, command);
         }
         log.info("namecheap {} ok", command);
         return root;
     }
 
-    private NamecheapException error(Element root, String apiKey, String command) {
+    private NamecheapException error(Element root, NamecheapCredentials credentials, String command) {
+        String apiKey = credentials.apiKey();
+        String ip = credentials.clientIp();
         NodeList errors = root.getElementsByTagNameNS("*", "Error");
         String number = "";
         String text = "the request failed";
@@ -254,9 +258,9 @@ public class NamecheapClient {
         if (IP_ERRORS.contains(number) || (lower.contains("ip") && (lower.contains("invalid request ip")
                 || lower.contains("whitelist") || lower.contains("requestip") || lower.contains("clientip")))) {
             return new NamecheapException(ErrorCode.NAMECHEAP_IP_NOT_WHITELISTED,
-                    "Namecheap refused this server's IP address (" + properties.clientIp() + "). In Namecheap, open "
+                    "Namecheap refused this server's IP address (" + ip + "). In Namecheap, open "
                             + "Profile → Tools → Namecheap API Access, make sure API access is ON and add "
-                            + properties.clientIp() + " to the whitelisted IPs. Changes can take a few minutes.");
+                            + ip + " to the whitelisted IPs. Changes can take a few minutes.");
         }
         if (KEY_ERRORS.contains(number) || lower.contains("apikey") || lower.contains("api key")
                 || lower.contains("apiuser") || lower.contains("api user") || lower.contains("username")) {

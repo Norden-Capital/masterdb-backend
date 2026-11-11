@@ -107,7 +107,7 @@ abstract class DnsFlowTestBase {
     private void clean() {
         users.deleteAll();
         jdbc.update("delete from domains");
-        jdbc.update("delete from namecheap_account");
+        jdbc.update("delete from namecheap_accounts");
         jdbc.update("delete from activity_log");
     }
 

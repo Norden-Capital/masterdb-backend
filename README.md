@@ -202,14 +202,14 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
 
 #### DNS management
 
-Namecheap account, domains, managed DNS records and DNS health (`dns/` package, V8–V11).
+Namecheap accounts, domains, managed DNS records and DNS health (`dns/` package, V8–V11, V21).
 
 | Call | Permission |
 | --- | --- |
 | `GET /api/v1/dns/namecheap/account` (never the key, only `apiKeySet`) | DNS:VIEW |
 | `PUT` it (key write-only, blank = keep) / `DELETE` it | DNS:EDIT / DNS:DELETE |
 | `POST /api/v1/dns/namecheap/account/test` (getList; 200 with `ok` + `code`) | DNS:RUN |
-| `GET /api/v1/dns/domains` (`q`, `source`, `expiry`, `health`, sort) / `GET …/{id}` | DNS:VIEW |
+| `GET /api/v1/dns/domains` (`q`, `source`, `expiry`, `health`, `account`, sort) / `GET …/{id}` | DNS:VIEW |
 | `POST /api/v1/dns/domains` (by hand) / `GET /api/v1/dns/namecheap/domains` / `POST /api/v1/dns/domains/import` | DNS:CREATE |
 | `DELETE /api/v1/dns/domains/{id}` | DNS:DELETE |
 | `GET …/{id}/dns-settings`, `…/snapshots`, `…/snapshots/{sid}` | DNS:VIEW |
@@ -224,6 +224,21 @@ Namecheap account, domains, managed DNS records and DNS health (`dns/` package, 
   `DNS_CHANGED_SINCE_PREVIEW` if Namecheap changed) → snapshot → setHosts → getHosts to verify.
   Unsafe cases are 409 `DNS_WRITE_REFUSED`.
 - Health: daily at 04:15 UTC (`app.dns.health-cron`) for every domain, plus "Re-check".
+- **Several Namecheap accounts** (V21, 2026-11-10): `GET/POST /api/v1/dns/namecheap/accounts`,
+  `GET/PUT/DELETE …/accounts/{id}`, `POST …/accounts/{id}/test` (VIEW / EDIT / EDIT / DELETE /
+  RUN). Each has a unique label, API user (unique per environment), username, write-only key,
+  optional client IP (empty = `NAMECHEAP_CLIENT_IP`) and production/sandbox
+  (`NAMECHEAP_SANDBOX_API_URL`). V21 turned the single account into the first one, "Namecheap",
+  and linked every Namecheap domain to it. The old `/dns/namecheap/account` calls still work on
+  the first account until the website moves to the table.
+- Each domain is read and written through **its own account** (`namecheapAccount` in the
+  domain). Import and `GET /dns/namecheap/domains` take `accountId` (optional with one account).
+  `PUT /dns/domains/{id}/account` (DNS:EDIT) links, moves (the account must list the domain) or
+  unlinks (`null`). A domain without an account can't be written. Deleting an account in use:
+  409 `NAMECHEAP_ACCOUNT_IN_USE` until its domains are moved or unlinked.
+- Deleting a domain a server uses (linked, MTA installed for it, or an install queued/running)
+  is refused: 409 `DOMAIN_IN_USE` with `servers` ("Used by server X. Unlink it first."), as in the
+  old app.
 
 #### Server management
 

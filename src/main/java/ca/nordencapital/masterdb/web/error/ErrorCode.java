@@ -46,6 +46,10 @@ public enum ErrorCode {
     NAMECHEAP_ERROR,
     /** Namecheap could not be reached or sent something unreadable. */
     NAMECHEAP_UNREACHABLE,
+    /** DNS: the Namecheap account can't be deleted while domains use it (move or unlink them first). */
+    NAMECHEAP_ACCOUNT_IN_USE,
+    /** DNS: the domain can't be deleted while a server uses it (linked, MTA installed or installing); has {@code servers}. */
+    DOMAIN_IN_USE,
     /** DNS: the records at Namecheap changed after the preview; preview again before writing. */
     DNS_CHANGED_SINCE_PREVIEW,
     /** DNS: the records can't be written safely (not a Namecheap domain, other DNS host, record type setHosts can't keep, ...). */

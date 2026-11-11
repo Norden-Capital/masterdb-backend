@@ -85,7 +85,8 @@ class NamecheapAccountFlowTest {
         loginService.clearUnknownAccountAttempts();
         NamecheapStub.reset();
         users.deleteAll();
-        jdbc.update("delete from namecheap_account");
+        jdbc.update("delete from domains");
+        jdbc.update("delete from namecheap_accounts");
         jdbc.update("delete from activity_log");
         if (hash == null) {
             hash = encoder.encode(PASSWORD);
@@ -102,7 +103,8 @@ class NamecheapAccountFlowTest {
     @AfterEach
     void tearDown() {
         users.deleteAll();
-        jdbc.update("delete from namecheap_account");
+        jdbc.update("delete from domains");
+        jdbc.update("delete from namecheap_accounts");
         jdbc.update("delete from activity_log");
         limiter.clear();
         NamecheapStub.reset();
@@ -138,7 +140,7 @@ class NamecheapAccountFlowTest {
         assertThat(added.statusCode()).isEqualTo(200);
         assertThat(added.body()).contains("\"configured\":true", "\"apiUser\":\"testuser\"",
                 "\"username\":\"testuser\"", "\"apiKeySet\":true").doesNotContain(KEY);
-        String stored = jdbc.queryForObject("select api_key_enc from namecheap_account", String.class);
+        String stored = jdbc.queryForObject("select api_key_enc from namecheap_accounts", String.class);
         assertThat(stored).startsWith("v1:").doesNotContain(KEY);
         assertThat(client.send("GET", PATH, owner, null).body()).doesNotContain(KEY).contains("\"apiKeySet\":true");
 

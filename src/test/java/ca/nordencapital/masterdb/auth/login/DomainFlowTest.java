@@ -76,7 +76,7 @@ class DomainFlowTest extends DnsFlowTestBase {
         HttpResponse<String> res = get("/api/v1/dns/namecheap/domains");
         assertThat(res.statusCode()).isEqualTo(424);
         assertThat(res.body()).contains("\"code\":\"NAMECHEAP_IP_NOT_WHITELISTED\"", "203.0.113.10");
-        jdbc.update("delete from namecheap_account");
+        jdbc.update("delete from namecheap_accounts");
         assertThat(get("/api/v1/dns/namecheap/domains").body()).contains("NAMECHEAP_NOT_CONFIGURED");
     }
 

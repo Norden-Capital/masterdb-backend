@@ -39,6 +39,28 @@ class ServerLinkFlowTest extends ServerFlowTestBase {
                 + (domainId == null ? "" : ",\"domainId\":\"" + domainId + "\"") + "}");
     }
 
+    /** Old app's rule: a domain used by a server or an MTA can't be deleted; it works once unlinked. */
+    @Test
+    void aDomainInUseByAServerCanNotBeDeleted() throws Exception {
+        assertThat(link(domain).statusCode()).isEqualTo(200);
+        HttpResponse<String> refused = client.send("DELETE", "/api/v1/dns/domains/" + domain, owner, null);
+        assertThat(refused.statusCode()).isEqualTo(409);
+        assertThat(refused.body()).contains("\"code\":\"DOMAIN_IN_USE\"", "Used by server alpha. Unlink it first",
+                "\"servers\":[\"alpha\"]");
+        assertThat(get("/api/v1/servers/" + server).body()).contains("example-one.com");
+
+        // Unlinked, but its MTA is installed for the domain: still in use.
+        assertThat(link(null).statusCode()).isEqualTo(200);
+        jdbc.update("update servers set mta_installed_at = now(), mta_domain = 'example-one.com' where public_id = ?::uuid",
+                server);
+        assertThat(client.send("DELETE", "/api/v1/dns/domains/" + domain, owner, null).body())
+                .contains("DOMAIN_IN_USE", "alpha");
+        jdbc.update("update servers set mta_installed_at = null, mta_domain = null");
+
+        assertThat(client.send("DELETE", "/api/v1/dns/domains/" + domain, owner, null).statusCode()).isEqualTo(204);
+        assertThat(get("/api/v1/dns/domains/" + domain).statusCode()).isEqualTo(404);
+    }
+
     @Test
     void linkingGivesTheDomainItsMailIpAndTheServerItsIdentity() throws Exception {
         client.send("PUT", "/api/v1/dns/domains/" + domain + "/dns-settings", owner, "{\"mailIp\":\"198.51.100.9\"}");

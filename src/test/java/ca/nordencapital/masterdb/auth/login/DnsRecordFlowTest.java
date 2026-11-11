@@ -176,7 +176,7 @@ class DnsRecordFlowTest extends DnsFlowTestBase {
         String manual = addManual("manual-only.example");
         HttpResponse<String> res = get("/api/v1/dns/domains/" + manual + "/records/preview");
         assertThat(res.statusCode()).isEqualTo(409);
-        assertThat(res.body()).contains("Import this domain from Namecheap first");
+        assertThat(res.body()).contains("not linked to a Namecheap account");
         // Namecheap refusing the IP is passed on.
         NamecheapStub.answer("namecheap.domains.dns.getHosts", "error-ip-not-whitelisted");
         assertThat(get(base + "/records/preview").body()).contains("NAMECHEAP_IP_NOT_WHITELISTED");

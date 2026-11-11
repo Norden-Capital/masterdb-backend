@@ -5,9 +5,12 @@ import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.dns.namecheap.NamecheapAccountService;
+import ca.nordencapital.masterdb.dns.namecheap.NamecheapAccountService.AccountRef;
 import ca.nordencapital.masterdb.dns.namecheap.NamecheapClient;
 import ca.nordencapital.masterdb.dns.namecheap.NamecheapClient.AccountDomain;
+import ca.nordencapital.masterdb.web.error.ApiException;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
+import ca.nordencapital.masterdb.web.error.ErrorCode;
 import ca.nordencapital.masterdb.web.error.ConflictException;
 import ca.nordencapital.masterdb.web.error.NotFoundException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
@@ -15,6 +18,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.data.domain.Sort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -88,14 +92,22 @@ public class DomainService {
     public record DomainItem(UUID publicId, String name, Source source, LocalDate registeredAt,
             LocalDate expiresAt, Boolean expired, Boolean autoRenew, Boolean locked, Boolean usesNamecheapDns,
             Instant namecheapSyncedAt, String healthStatus, Instant healthCheckedAt, Instant createdAt,
-            Instant updatedAt) {
+            Instant updatedAt, AccountLink namecheapAccount) {
     }
 
-    /** Internal: with the database id. */
-    public record Domain(long id, DomainItem item) {
+    /** The Namecheap account a domain's records go through; absent = not linked (can't be written). */
+    public record AccountLink(UUID publicId, String label) {
     }
 
-    public record Filter(String q, Source source, Expiry expiry, HealthFilter health) {
+    /** Internal: with the database ids ({@code accountId} null = not linked). */
+    public record Domain(long id, DomainItem item, Long accountId) {
+    }
+
+    /** @param account only domains linked to this Namecheap account */
+    public record Filter(String q, Source source, Expiry expiry, HealthFilter health, UUID account) {
+        public Filter(String q, Source source, Expiry expiry, HealthFilter health) {
+            this(q, source, expiry, health, null);
+        }
     }
 
     /** One domain of the Namecheap account, for the import modal. */
@@ -107,7 +119,9 @@ public class DomainService {
     }
 
     static final String SELECT = "select d.*, case d.health_status when 'PROBLEM' then 0 when 'ERROR' then 1 "
-            + "when 'OK' then 2 else 3 end as health_rank from domains d";
+            + "when 'OK' then 2 else 3 end as health_rank, na.public_id as nc_account_public_id, "
+            + "na.label as nc_account_label from domains d left join namecheap_accounts na "
+            + "on na.id = d.namecheap_account_id";
 
     static final RowMapper<Domain> ROW = (rs, n) -> new Domain(rs.getLong("id"), new DomainItem(
             rs.getObject("public_id", UUID.class), rs.getString("name"), Source.valueOf(rs.getString("source")),
@@ -115,7 +129,10 @@ public class DomainService {
             (Boolean) rs.getObject("nc_auto_renew"), (Boolean) rs.getObject("nc_locked"),
             (Boolean) rs.getObject("nc_uses_namecheap_dns"), instant(rs.getTimestamp("nc_synced_at")),
             rs.getString("health_status"), instant(rs.getTimestamp("health_checked_at")),
-            instant(rs.getTimestamp("created_at")), instant(rs.getTimestamp("updated_at"))));
+            instant(rs.getTimestamp("created_at")), instant(rs.getTimestamp("updated_at")),
+            rs.getObject("nc_account_public_id") == null ? null
+                    : new AccountLink(rs.getObject("nc_account_public_id", UUID.class), rs.getString("nc_account_label"))),
+            (Long) rs.getObject("namecheap_account_id"));
 
     @Transactional(readOnly = true)
     public PageResponse<DomainItem> list(Filter filter, Pageable pageable) {
@@ -163,6 +180,10 @@ public class DomainService {
                 case UNKNOWN -> parts.add("d.nc_expires is null");
             }
         }
+        if (f.account() != null) {
+            parts.add("d.namecheap_account_id = (select id from namecheap_accounts where public_id = ?)");
+            args.add(f.account());
+        }
         if (f.health() != null) {
             if (f.health() == HealthFilter.UNCHECKED) {
                 parts.add("d.health_status is null");
@@ -207,9 +228,13 @@ public class DomainService {
         return d.item();
     }
 
-    /** Every domain on the Namecheap account, each marked when it is already in MasterDB. */
-    public List<AccountDomainView> namecheapDomains() {
-        List<AccountDomain> remote = namecheap.allDomains(account.credentials());
+    /**
+     * Every domain on one Namecheap account (the only one when {@code accountId} is null and there is
+     * exactly one), each marked when it is already in MasterDB.
+     */
+    public List<AccountDomainView> namecheapDomains(UUID accountId) {
+        AccountRef acc = account.choose(accountId);
+        List<AccountDomain> remote = namecheap.allDomains(account.credentials(acc.id()));
         Set<String> present = new HashSet<>(jdbc.queryForList("select name from domains", String.class));
         return remote.stream().map(d -> new AccountDomainView(d.name(), d.expires(), d.expired(), d.autoRenew(),
                 d.locked(), d.usesNamecheapDns(), present.contains(d.name()))).toList();
@@ -218,11 +243,11 @@ public class DomainService {
     /**
      * Imports only the selected names. The list is fetched again, so only
      * names really on the account are accepted (400 otherwise). New names are
-     * added as NAMECHEAP; names already present get fresh Namecheap metadata,
-     * and a MANUAL one becomes NAMECHEAP (it is on the account, so its records
-     * can now be managed).
+     * added as NAMECHEAP; names already present get fresh Namecheap metadata
+     * and are linked to this account, and a MANUAL one becomes NAMECHEAP (it is
+     * on the account, so its records can now be managed).
      */
-    public ImportResult importSelected(AuthPrincipal caller, List<String> names) {
+    public ImportResult importSelected(AuthPrincipal caller, UUID accountId, List<String> names) {
         if (names == null || names.isEmpty()) {
             throw BadRequestException.validation("names", "select at least one domain");
         }
@@ -237,34 +262,77 @@ public class DomainService {
             }
             wanted.add(v);
         }
+        AccountRef acc = account.choose(accountId);
         Map<String, AccountDomain> remote = new LinkedHashMap<>();
-        namecheap.allDomains(account.credentials()).forEach(d -> remote.put(d.name(), d));
+        namecheap.allDomains(account.credentials(acc.id())).forEach(d -> remote.put(d.name(), d));
         List<String> missing = wanted.stream().filter(n -> !remote.containsKey(n)).toList();
         if (!missing.isEmpty()) {
-            throw BadRequestException.validation("names", "not on the Namecheap account: "
+            throw BadRequestException.validation("names", "not on the Namecheap account " + acc.label() + ": "
                     + String.join(", ", missing.subList(0, Math.min(5, missing.size()))));
         }
         // The Namecheap call above runs outside any transaction; only the writes are in one.
-        return tx.execute(status -> save(caller, wanted, remote));
+        return tx.execute(status -> save(caller, acc, wanted, remote));
     }
 
-    private ImportResult save(AuthPrincipal caller, Set<String> wanted, Map<String, AccountDomain> remote) {
+    /**
+     * Links a domain to a Namecheap account (its records are then read and
+     * written through it), moves it to another one, or unlinks it
+     * ({@code accountId} null: it can't be written until linked again).
+     * Linking checks that the domain is on that account and refreshes its
+     * Namecheap data; the source (how it was added) stays as it is.
+     */
+    public DomainItem setAccount(AuthPrincipal caller, UUID domainId, UUID accountId) {
+        Domain d = find(domainId);
+        String from = d.item().namecheapAccount() == null ? "" : d.item().namecheapAccount().label();
+        if (accountId == null) {
+            return tx.execute(status -> {
+                jdbc.update("update domains set namecheap_account_id = null, updated_at = ? where id = ?",
+                        Timestamp.from(clock.instant()), d.id());
+                activity.record(ActivityAction.DOMAIN_ACCOUNT_CHANGED, Party.of(caller), party(d),
+                        Map.of("from", from, "to", ""));
+                log.info("domain {} unlinked from its namecheap account by {}", d.item().name(),
+                        caller.userPublicId());
+                return find(domainId).item();
+            });
+        }
+        AccountRef acc = account.ref(accountId);
+        AccountDomain remote = namecheap.allDomains(account.credentials(acc.id())).stream()
+                .filter(r -> r.name().equals(d.item().name())).findFirst()
+                .orElseThrow(() -> BadRequestException.validation("accountId",
+                        d.item().name() + " is not on the Namecheap account " + acc.label()));
+        return tx.execute(status -> {
+            Timestamp now = Timestamp.from(clock.instant());
+            jdbc.update("update domains set namecheap_account_id = ?, nc_created = ?, nc_expires = ?, "
+                            + "nc_expired = ?, nc_locked = ?, nc_auto_renew = ?, nc_uses_namecheap_dns = ?, "
+                            + "nc_synced_at = ?, updated_at = ? where id = ?", acc.id(), sqlDate(remote.created()),
+                    sqlDate(remote.expires()), remote.expired(), remote.locked(), remote.autoRenew(),
+                    remote.usesNamecheapDns(), now, now, d.id());
+            activity.record(ActivityAction.DOMAIN_ACCOUNT_CHANGED, Party.of(caller), party(d),
+                    Map.of("from", from, "to", acc.label()));
+            log.info("domain {} linked to namecheap account {} by {}", d.item().name(), acc.publicId(),
+                    caller.userPublicId());
+            return find(domainId).item();
+        });
+    }
+
+    private ImportResult save(AuthPrincipal caller, AccountRef acc, Set<String> wanted,
+            Map<String, AccountDomain> remote) {
         Timestamp now = Timestamp.from(clock.instant());
         List<String> added = new ArrayList<>();
         List<String> updated = new ArrayList<>();
         for (String name : wanted) {
             AccountDomain d = remote.get(name);
-            int changed = jdbc.update("update domains set source = 'NAMECHEAP', nc_created = ?, nc_expires = ?, "
-                            + "nc_expired = ?, nc_locked = ?, nc_auto_renew = ?, nc_uses_namecheap_dns = ?, "
-                            + "nc_synced_at = ?, updated_at = ? where name = ?",
-                    sqlDate(d.created()), sqlDate(d.expires()), d.expired(), d.locked(), d.autoRenew(),
+            int changed = jdbc.update("update domains set source = 'NAMECHEAP', namecheap_account_id = ?, "
+                            + "nc_created = ?, nc_expires = ?, nc_expired = ?, nc_locked = ?, nc_auto_renew = ?, "
+                            + "nc_uses_namecheap_dns = ?, nc_synced_at = ?, updated_at = ? where name = ?",
+                    acc.id(), sqlDate(d.created()), sqlDate(d.expires()), d.expired(), d.locked(), d.autoRenew(),
                     d.usesNamecheapDns(), now, now, name);
             if (changed == 0) {
-                jdbc.update("insert into domains (name, source, nc_created, nc_expires, nc_expired, nc_locked, "
-                                + "nc_auto_renew, nc_uses_namecheap_dns, nc_synced_at, created_at, updated_at) "
-                                + "values (?, 'NAMECHEAP', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        name, sqlDate(d.created()), sqlDate(d.expires()), d.expired(), d.locked(), d.autoRenew(),
-                        d.usesNamecheapDns(), now, now, now);
+                jdbc.update("insert into domains (name, source, namecheap_account_id, nc_created, nc_expires, "
+                                + "nc_expired, nc_locked, nc_auto_renew, nc_uses_namecheap_dns, nc_synced_at, "
+                                + "created_at, updated_at) values (?, 'NAMECHEAP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        name, acc.id(), sqlDate(d.created()), sqlDate(d.expires()), d.expired(), d.locked(),
+                        d.autoRenew(), d.usesNamecheapDns(), now, now, now);
                 added.add(name);
             } else {
                 updated.add(name);
@@ -274,7 +342,8 @@ public class DomainService {
         details.put("added", added.subList(0, Math.min(40, added.size())));
         details.put("addedCount", added.size());
         details.put("updatedCount", updated.size());
-        activity.record(ActivityAction.DOMAINS_IMPORTED, Party.of(caller), Party.label("Namecheap account"), details);
+        details.put("account", acc.label());
+        activity.record(ActivityAction.DOMAINS_IMPORTED, Party.of(caller), acc.party(), details);
         log.info("domains imported from namecheap: {} added, {} refreshed, by {}", added.size(), updated.size(),
                 caller.userPublicId());
         return new ImportResult(added, updated, List.of());
@@ -283,10 +352,38 @@ public class DomainService {
     @Transactional
     public void delete(AuthPrincipal caller, UUID publicId) {
         Domain d = find(publicId);
+        // Old app's rule: a domain used by a server or an MTA can't be removed (no silent unlinking).
+        List<String> users = jdbc.queryForList("select distinct s.name from servers s where s.domain_id = ? "
+                + "or (s.mta_installed_at is not null and s.mta_domain = ?) union select s.name from mta_installs m "
+                + "join servers s on s.id = m.server_id where m.domain_id = ? and m.status in ('QUEUED', 'RUNNING') "
+                + "order by 1", String.class, d.id(), d.item().name(), d.id());
+        if (!users.isEmpty()) {
+            throw new InUse(users);
+        }
         jdbc.update("delete from domains where id = ?", d.id());
         activity.record(ActivityAction.DOMAIN_DELETED, Party.of(caller), party(d),
                 Map.of("source", d.item().source().name()));
         log.info("domain deleted: {} by {}", d.item().name(), caller.userPublicId());
+    }
+
+    /**
+     * 409 DOMAIN_IN_USE: a server is linked to the domain, has its MTA installed for it, or is installing
+     * one; {@code servers} lists their names.
+     */
+    static class InUse extends ApiException {
+        private final List<String> servers;
+
+        InUse(List<String> servers) {
+            super(HttpStatus.CONFLICT, ErrorCode.DOMAIN_IN_USE, "Used by server" + (servers.size() == 1 ? " " : "s ")
+                    + String.join(", ", servers) + ". Unlink " + (servers.size() == 1 ? "it" : "them")
+                    + " first (server page: domain and MTA).", null);
+            this.servers = List.copyOf(servers);
+        }
+
+        @Override
+        public Map<String, Object> getProperties() {
+            return Map.of("servers", servers);
+        }
     }
 
     private Domain byName(String name) {

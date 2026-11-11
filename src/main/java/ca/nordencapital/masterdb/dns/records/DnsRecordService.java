@@ -233,7 +233,7 @@ public class DnsRecordService {
     public Plan preview(UUID domainId) {
         Domain d = writable(domainId);
         DnsSettings s = settingsForSetup(d);
-        Zone zone = zone(d, account.credentials());
+        Zone zone = zone(d, account.credentials(d.accountId()));
         return setupPlan(d, s, zone);
     }
 
@@ -242,7 +242,7 @@ public class DnsRecordService {
         try {
             Domain d = writable(domainId);
             DnsSettings s = settingsForSetup(d);
-            NamecheapCredentials credentials = account.credentials();
+            NamecheapCredentials credentials = account.credentials(d.accountId());
             Zone zone = zone(d, credentials);
             Plan plan = setupPlan(d, s, zone);
             if (!plan.token().equals(token)) {
@@ -303,7 +303,7 @@ public class DnsRecordService {
     public Plan restorePreview(UUID domainId, UUID snapshotId) {
         Domain d = writable(domainId);
         SnapshotView snap = snapshot(domainId, snapshotId);
-        return restorePlan(d, snap, zone(d, account.credentials()));
+        return restorePlan(d, snap, zone(d, account.credentials(d.accountId())));
     }
 
     public WriteResult restore(AuthPrincipal caller, UUID domainId, UUID snapshotId, String token) {
@@ -311,7 +311,7 @@ public class DnsRecordService {
         try {
             Domain d = writable(domainId);
             SnapshotView snap = snapshot(domainId, snapshotId);
-            NamecheapCredentials credentials = account.credentials();
+            NamecheapCredentials credentials = account.credentials(d.accountId());
             Zone zone = zone(d, credentials);
             Plan plan = restorePlan(d, snap, zone);
             if (!plan.token().equals(token)) {
@@ -344,9 +344,10 @@ public class DnsRecordService {
 
     private Domain writable(UUID domainId) {
         Domain d = domains.find(domainId);
-        if (d.item().source() != DomainService.Source.NAMECHEAP) {
-            throw DnsWriteException.refused("Records can only be written for domains on the Namecheap account. "
-                    + "Import this domain from Namecheap first.");
+        if (d.accountId() == null) {
+            // Every read and write goes through the domain's own Namecheap account.
+            throw DnsWriteException.refused("This domain is not linked to a Namecheap account. Import it from "
+                    + "Namecheap first, or link it to the account it is on.");
         }
         return d;
     }

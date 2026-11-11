@@ -39,6 +39,8 @@ public final class NamecheapStub {
         start();
         String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/xml.response";
         registry.add("app.namecheap.base-url", () -> url);
+        registry.add("app.namecheap.sandbox-url",
+                () -> "http://127.0.0.1:" + server.getAddress().getPort() + "/sandbox/xml.response");
         registry.add("app.namecheap.client-ip", () -> "203.0.113.10");
     }
 
@@ -51,9 +53,11 @@ public final class NamecheapStub {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        server.createContext("/xml.response", exchange -> {
+        // "/" takes both endpoints; "_endpoint" says which one a call went to (production or sandbox).
+        server.createContext("/", exchange -> {
             Map<String, String> params = form(new String(exchange.getRequestBody().readAllBytes(),
                     StandardCharsets.UTF_8));
+            params.put("_endpoint", exchange.getRequestURI().getPath().startsWith("/sandbox/") ? "sandbox" : "production");
             REQUESTS.add(params);
             Function<Map<String, String>, String> answer = ANSWERS.get(params.getOrDefault("Command", ""));
             String xml = answer == null ? fixture("error-unknown-command") : answer.apply(params);
