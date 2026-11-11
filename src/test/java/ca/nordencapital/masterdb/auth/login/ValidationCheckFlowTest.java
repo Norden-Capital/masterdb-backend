@@ -142,4 +142,20 @@ class ValidationCheckFlowTest extends ValidationFlowTestBase {
         String nobody = member("DNS:VIEW");
         assertThat(client.send("GET", "/api/v1/validation/servers", nobody, null).statusCode()).isEqualTo(403);
     }
+
+    @Test
+    void yahooAndAolAreCatchAllWithoutAnySmtpConnection() throws Exception {
+        dns.mx("aol.test", new Mx(1, "mx-aol.mail.gm0.yahoodns.net")).a("mx-aol.mail.gm0.yahoodns.net", "127.0.0.1");
+        String body = check("someone@aol.test").body();
+        assertThat(body).contains("\"category\":\"CATCH_ALL\"", "\"reason\":\"not checked (Yahoo/AOL)\"",
+                "\"mxHost\":\"mx-aol.mail.gm0.yahoodns.net\"");
+        assertThat(SMTP.connections()).isZero();
+        assertThat(SSH.exchanges()).noneMatch(e -> e.command().contains("direct-tcpip"));
+        assertThat(jdbc.queryForObject("select count(*) from validation_cooldowns", Integer.class)).isZero();
+
+        // A non-Yahoo address still goes the normal way.
+        SMTP.recipient("jane@other.test", "250 2.1.5 Ok");
+        assertThat(check("jane@other.test").body()).contains("\"category\":\"VALID\"");
+        assertThat(SMTP.connections()).isEqualTo(1);
+    }
 }

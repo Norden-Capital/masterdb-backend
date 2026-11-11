@@ -284,7 +284,9 @@ public class BulkRunner implements DisposableBean {
                         continue;
                     }
                 }
-                List<String> paused = pacing.paused(serverId);
+                List<String> paused = new ArrayList<>(pacing.paused(serverId));
+                // Yahoo / AOL is never checked, so an old pause must not hold its addresses back.
+                paused.remove(Pacing.YAHOO);
                 current = claim(run.jobId, serverId, paused);
                 if (current == null) {
                     if (finishIfDone(run.jobId)) {
@@ -300,6 +302,13 @@ public class BulkRunner implements DisposableBean {
                 EmailAddress email = EmailAddress.parse(current.email()).orElseThrow();
                 String provider = current.provider() != null ? current.provider()
                         : pacing.provider(prober.destinations(email).primary(email.domain()));
+                if (pacing.skipped(provider)) {
+                    // Yahoo / AOL: catch-all without connecting; no pacing slot, cooldown or server turn.
+                    save(run.jobId, current, Pacing.notChecked(prober.destinations(email).primary(email.domain())),
+                            null, provider);
+                    current = null;
+                    continue;
+                }
                 if (paused.contains(provider) || !pacing.check(serverId, provider).allowed()) {
                     release(current.id(), provider, false);
                     current = null;
@@ -406,8 +415,9 @@ public class BulkRunner implements DisposableBean {
             int n = jdbc.update("update validation_job_emails set category = ?, smtp_code = ?, mx_host = ?, reason = "
                             + "?, reply = ?, server_id = ?, server_name = ?, checked_at = ?, attempts = attempts + 1, "
                             + "provider = ?, claimed_by = null where id = ? and category is null", v.category().name(),
-                    v.code(), cut(v.mx(), 253), cut(v.reason(), 500), cut(v.reply(), 500), server.id(),
-                    server.item().name(), now, provider, row.id());
+                    v.code(), cut(v.mx(), 253), cut(v.reason(), 500), cut(v.reply(), 500),
+                    server == null ? null : server.id(), server == null ? null : server.item().name(), now, provider,
+                    row.id());
             if (n == 1) {
                 jdbc.update("update validation_jobs set pending = pending - 1, " + col + " = " + col + " + 1, "
                         + "message = null, updated_at = ? where id = ?", now, jobId);

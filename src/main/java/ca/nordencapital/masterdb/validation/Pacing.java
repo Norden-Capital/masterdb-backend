@@ -85,6 +85,21 @@ public class Pacing {
         providers = null;
     }
 
+    /** Yahoo / AOL mail servers accept every address, so they are never checked (decided 2026-11-10). */
+    public static final String YAHOO = "YAHOO";
+    public static final String NOT_CHECKED_YAHOO = "not checked (Yahoo/AOL)";
+
+    /** True when the address's first mail server is Yahoo / AOL: no SMTP connection, the answer is catch-all. */
+    public boolean skipped(String provider) {
+        return YAHOO.equals(provider);
+    }
+
+    /** The result given to a Yahoo / AOL address without connecting. */
+    public static Verdict notChecked(String mxHost) {
+        return new Verdict(Category.CATCH_ALL, 0, mxHost == null ? "" : mxHost, NOT_CHECKED_YAHOO, "",
+                List.of(), false, false);
+    }
+
     /** GOOGLE, MICROSOFT, YAHOO, or OTHER:&lt;mail server&gt; (each other server paced on its own). */
     public String provider(String mxHost) {
         String host = mxHost == null ? "" : mxHost.toLowerCase(Locale.ROOT);

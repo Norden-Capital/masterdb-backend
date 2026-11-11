@@ -198,4 +198,25 @@ class BulkJobFlowTest extends ValidationFlowTestBase {
                 + "\"rateCooldownS\":1,\"blockCooldownS\":1,\"maxCooldownS\":1}").statusCode()).isEqualTo(403);
         post("/api/v1/validation/jobs/" + id + "/stop", null);
     }
+
+    @Test
+    void yahooAddressesAreCatchAllUntouchedByPacingAndRetry() throws Exception {
+        dns.mx("yahoo.test", new ca.nordencapital.masterdb.dns.health.DnsLookup.Mx(1, "mta5.am0.yahoodns.net"))
+                .a("mta5.am0.yahoodns.net", "127.0.0.1");
+        // An old Yahoo pause must not hold Yahoo addresses back.
+        jdbc.update("insert into validation_cooldowns (server_id, provider, failures, cooldown_until, updated_at) "
+                + "select id, 'YAHOO', 1, now() + interval '1 hour', now() from servers where name = 'probe1'");
+        SMTP.recipient("b@other.test", "451 4.3.0 Temporary failure");
+        String id = start("a@yahoo.test\nb@other.test\nc@yahoo.test", server);
+        String body = waitFor(id, "\"status\":\"COMPLETED\"");
+        assertThat(body).contains("\"total\":3", "\"catchAll\":2", "\"unknown\":1");
+        assertThat(jdbc.queryForList("select reason from validation_job_emails where email like '%@yahoo.test'",
+                String.class)).containsOnly("not checked (Yahoo/AOL)");
+        assertThat(SMTP.commands()).noneMatch(c -> c.contains("yahoo.test"));
+        assertThat(SMTP.connections()).isEqualTo(1);
+
+        post("/api/v1/validation/jobs/" + id + "/retry-unknown", null);
+        assertThat(waitFor(id, "\"status\":\"COMPLETED\"")).contains("\"total\":3", "\"catchAll\":2");
+        assertThat(SMTP.commands()).noneMatch(c -> c.contains("yahoo.test"));
+    }
 }

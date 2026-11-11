@@ -91,8 +91,11 @@ public class SingleCheckService {
         Verdict v;
         String mxHost = prober.destinations(email).primary(email.domain());
         String provider = pacing.provider(mxHost);
-        Pacing.Decision wait = pacing.check(s.id(), provider);
-        if (!wait.allowed()) {
+        Pacing.Decision wait = pacing.skipped(provider) ? null : pacing.check(s.id(), provider);
+        if (wait == null) {
+            // Yahoo / AOL: no connection, no pacing slot, no cooldown.
+            v = Pacing.notChecked(mxHost);
+        } else if (!wait.allowed()) {
             v = new Verdict(Category.UNKNOWN, 0, mxHost, wait.reason(), "", List.of(), false, false);
         } else {
             try (Tunnel tunnel = ssh.tunnel(s, SSH_TIMEOUT)) {

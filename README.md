@@ -393,6 +393,13 @@ answer (421, 4.7.x, greylisting, ...) pauses that provider for that server 2 min
 answer 30 min, doubling each time up to 1 hour; the pause is in the database (survives a
 restart). A check during a pause is not made: it is UNKNOWN with the time it ends.
 
+**Yahoo / AOL are not checked** (decided 2026-11-10): they accept every address, so checking only wastes
+server time and hurts the server's standing with Yahoo. When the first mail server is in the YAHOO group
+(`.yahoodns.net`, `.yahoo.com`, the same match as the pacing), no SMTP connection is made and the result is
+CATCH_ALL with the reason `not checked (Yahoo/AOL)`, in single checks and bulk jobs alike. Such addresses take
+no pacing slot, cooldown or server turn (an old YAHOO pause is ignored), count once in the totals, and
+"Retry unknown" never touches them. The YAHOO pacing row stays in the database, unused.
+
 | Call | Permission |
 | --- | --- |
 | `GET /api/v1/validation/servers` → every server with `ready` / `reason` (connected + linked domain) | VALIDATION:VIEW |
