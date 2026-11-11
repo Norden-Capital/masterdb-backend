@@ -34,6 +34,18 @@ public record Permission(Module module, Action action) implements Comparable<Per
                 Action.valueOf(value.substring(colon + 1).trim()));
     }
 
+    /** Whether this can be granted to someone (false for the Owner-only Administration modules). */
+    public boolean grantable() {
+        return module.grantable();
+    }
+
+    /** Every permission that can be granted: the catalogue, the templates. */
+    public static SortedSet<Permission> grantableAll() {
+        SortedSet<Permission> out = new TreeSet<>();
+        all().stream().filter(Permission::grantable).forEach(out::add);
+        return out;
+    }
+
     /** Every permission there is: what the Owner holds. */
     public static SortedSet<Permission> all() {
         SortedSet<Permission> all = new TreeSet<>();

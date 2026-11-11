@@ -33,11 +33,15 @@ public class PermissionService {
         return owner ? Permission.all() : granted(userId);
     }
 
-    /** The user's stored grants (for the Owner: none, it needs none). */
+    /**
+     * The user's stored grants (for the Owner: none, it needs none). Old rows
+     * for Owner-only modules (ACTIVITY_LOG, BACKUPS) are ignored: they grant nothing.
+     */
     @Transactional(readOnly = true)
     public SortedSet<Permission> granted(Long userId) {
         SortedSet<Permission> out = new TreeSet<>();
-        grants.findByUserId(userId).forEach(g -> out.add(g.permission()));
+        grants.findByUserId(userId).stream().map(UserPermission::permission).filter(Permission::grantable)
+                .forEach(out::add);
         return out;
     }
 
@@ -48,6 +52,9 @@ public class PermissionService {
     @Transactional
     public SortedSet<Permission> replace(Long userId, Set<Permission> wanted, Long grantedBy) {
         SortedSet<Permission> saved = Permission.withImpliedView(wanted);
+        if (!saved.stream().allMatch(Permission::grantable)) {
+            throw new IllegalArgumentException("Owner-only permissions cannot be granted");
+        }
         grants.deleteByUserId(userId);
         Instant now = clock.instant();
         saved.forEach(p -> grants.save(new UserPermission(userId, p, now, grantedBy)));

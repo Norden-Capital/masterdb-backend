@@ -2,9 +2,7 @@ package ca.nordencapital.masterdb.activity;
 
 import ca.nordencapital.masterdb.activity.ActivityQuery.Entry;
 import ca.nordencapital.masterdb.activity.ActivityQuery.Filter;
-import ca.nordencapital.masterdb.auth.permission.Action;
-import ca.nordencapital.masterdb.auth.permission.Module;
-import ca.nordencapital.masterdb.auth.permission.RequiresPermission;
+import ca.nordencapital.masterdb.auth.permission.OwnerOnly;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.paging.PageParams;
@@ -35,8 +33,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** The activity log page: list with filters, CSV export. */
+/**
+ * The activity log page: list with filters, CSV export. Administration: Owner
+ * only, whatever anyone else is granted. What everyone does is still recorded.
+ */
 @Tag(name = "Activity log")
+@OwnerOnly
 @RestController
 @RequestMapping("/api/v1/activity")
 public class ActivityController {
@@ -53,7 +55,6 @@ public class ActivityController {
 
     @Operation(summary = "Activity log", description = "Filters: action (repeatable), user (public id, actor or "
             + "target), q (text in emails), from / to (ISO instants, to exclusive). Sort: occurredAt (default desc).")
-    @RequiresPermission(module = Module.ACTIVITY_LOG, action = Action.VIEW)
     @GetMapping
     public PageResponse<Entry> list(@ParameterObject PageParams params,
             @RequestParam(required = false) List<String> action, @RequestParam(required = false) UUID user,
@@ -68,7 +69,6 @@ public class ActivityController {
 
     @Operation(summary = "Export as CSV", description = "Same filters, newest first, at most 100,000 rows. "
             + "The export itself is logged.")
-    @RequiresPermission(module = Module.ACTIVITY_LOG, action = Action.EXPORT)
     @GetMapping(value = "/export", produces = "text/csv")
     @Transactional
     public void export(@AuthenticationPrincipal AuthPrincipal me,

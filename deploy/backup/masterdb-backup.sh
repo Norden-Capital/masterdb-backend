@@ -1,17 +1,27 @@
 #!/usr/bin/env bash
-# Nightly backup of the MasterDB Postgres database.
+# Backup of the MasterDB Postgres database.
 #
-# Installed on the VPS as /usr/local/sbin/masterdb-backup and run by
-# masterdb-backup.timer (daily ~03:15). Run it by hand with:
+# Installed on the VPS as /usr/local/sbin/masterdb-backup. Run by
+# masterdb-backup.timer (nightly), and by masterdb-backup-control for the
+# Backups page ("run now", and the safety backup before a restore).
+# Run it by hand with:
 #     systemctl start masterdb-backup && journalctl -u masterdb-backup -n 20 --no-pager
+#
+# Usage: masterdb-backup [--kind nightly|manual|safety] [--lock-held]
+#   --kind       names the file masterdb-YYYYmmdd-HHMMSS.dump (nightly, the
+#                default), ...-manual.dump or ...-safety.dump.
+#   --lock-held  internal, for masterdb-backup-control: the caller already holds
+#                the backup lock (during a restore), so do not take it again.
 #
 # What it does:
 #   1. pg_dump inside the running masterdb-postgres container (custom format,
 #      compressed) into a temporary file in /var/backups/masterdb.
 #   2. Checks pg_dump's exit status and that the file is readable by pg_restore.
-#   3. Only then renames it to masterdb-YYYYmmdd-HHMMSS.dump.
-#   4. Only then deletes dumps beyond the newest $KEEP. A failing night never
-#      deletes anything, so the good dumps survive a broken backup.
+#   3. Only then renames it to its final name.
+#   4. Only then deletes dumps older than RETENTION_DAYS (from
+#      /etc/masterdb-backup/backup.env, default 14), always keeping the newest
+#      $MIN_KEEP. A failing run never deletes anything, so the good dumps
+#      survive a broken backup.
 # Any failure exits non-zero, which systemd shows as "failed".
 # After every run (ok or not) it updates status.json via masterdb-backup-status.
 
@@ -22,13 +32,39 @@ BACKUP_DIR=/var/backups/masterdb
 CONTAINER=masterdb-postgres
 DB_NAME=masterdb
 DB_USER=masterdb
-KEEP=14
+SETTINGS=/etc/masterdb-backup/backup.env
+DEFAULT_RETENTION_DAYS=14
+MIN_KEEP=3
 LOCK=/run/lock/masterdb-backup.lock
 STATUS_HELPER=/usr/local/sbin/masterdb-backup-status
 
 log() { echo "masterdb-backup: $*"; }
 die() { error="$*"; echo "masterdb-backup: ERROR: $*" >&2; exit 1; }
 utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+kind=nightly
+lock_held=no
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kind)
+      [ $# -ge 2 ] || { echo "masterdb-backup: --kind needs a value" >&2; exit 2; }
+      case "$2" in nightly|manual|safety) kind="$2" ;; *) echo "masterdb-backup: bad kind" >&2; exit 2 ;; esac
+      shift 2 ;;
+    --lock-held) lock_held=yes; shift ;;
+    *) echo "masterdb-backup: unknown argument" >&2; exit 2 ;;
+  esac
+done
+suffix=""
+[ "$kind" = nightly ] || suffix="-$kind"
+
+# Retention in days. The file is read, never sourced: only RETENTION_DAYS=<1..365>.
+retention_days=$DEFAULT_RETENTION_DAYS
+if [ -f "$SETTINGS" ]; then
+  v="$(grep -E '^RETENTION_DAYS=[0-9]{1,3}$' "$SETTINGS" | tail -n 1 | cut -d= -f2 || true)"
+  if [ -n "$v" ] && [ "$v" -ge 1 ] && [ "$v" -le 365 ]; then
+    retention_days=$v
+  fi
+fi
 
 record=no; error=""; tmp=""; final=""
 finish() {
@@ -42,8 +78,8 @@ finish() {
       [ -n "$error" ] || error="unexpected error (exit $rc), see journalctl -u masterdb-backup"
     fi
     "$STATUS_HELPER" backup "$started_at" "$(utc)" "$ok" "$file" "$size" \
-        "$(( $(date +%s%3N) - start_ms ))" "$error" "$KEEP" \
-      || echo "masterdb-backup: WARNING: could not update $BACKUP_DIR/status.json" >&2
+        "$(( $(date +%s%3N) - start_ms ))" "$error" "$retention_days" "$kind" \
+      || echo "masterdb-backup: WARNING: could not update status.json" >&2
   fi
   exit "$rc"
 }
@@ -51,10 +87,12 @@ trap finish EXIT
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 
-# One run at a time (a manual run while the timer fires, for example).
+# One run at a time (a manual run while the timer fires, a restore, ...).
 # A run that finds another one busy leaves status.json to that one.
-exec 9>"$LOCK"
-flock -n 9 || die "another backup is still running"
+if [ "$lock_held" = no ]; then
+  exec 9>"$LOCK"
+  flock -n 9 || die "another backup or restore is still running"
+fi
 record=yes
 started_at="$(utc)"
 start_ms="$(date +%s%3N)"
@@ -79,10 +117,10 @@ free_kb="$(df -Pk "$BACKUP_DIR" | awk 'NR==2 {print $4}')"
   || die "not enough free disk: $((free_kb / 1024)) MB free, want $((need_kb / 1024)) MB"
 
 stamp="$(date +%Y%m%d-%H%M%S)"
-final="$BACKUP_DIR/masterdb-$stamp.dump"
-tmp="$BACKUP_DIR/.masterdb-$stamp.dump.partial"
+final="$BACKUP_DIR/masterdb-$stamp$suffix.dump"
+tmp="$BACKUP_DIR/.masterdb-$stamp$suffix.dump.partial"
 
-log "dumping $DB_NAME from $CONTAINER to $final"
+log "dumping $DB_NAME from $CONTAINER to $final ($kind)"
 
 # No pipe: the output goes straight to the file, so the exit status we test is
 # pg_dump's own (docker exec passes it through). nice runs inside the
@@ -107,13 +145,17 @@ duration=$(( ($(date +%s%3N) - start_ms) / 1000 ))
 size="$(du -h "$final" | cut -f1)"
 log "OK: $(basename "$final"), $size, $entries archive entries, ${duration}s"
 
-# Retention: only reached when today's dump is safely on disk.
+# Retention: only reached when this dump is safely on disk. Older than
+# retention_days goes, except the newest $MIN_KEEP, whatever their age.
 mapfile -t dumps < <(find "$BACKUP_DIR" -maxdepth 1 -name 'masterdb-*.dump' | sort -r)
-if [ "${#dumps[@]}" -gt "$KEEP" ]; then
-  for old in "${dumps[@]:$KEEP}"; do
-    rm -f -- "$old"
-    log "deleted old dump $(basename "$old")"
+cutoff=$(( $(date +%s) - retention_days * 86400 ))
+if [ "${#dumps[@]}" -gt "$MIN_KEEP" ]; then
+  for old in "${dumps[@]:$MIN_KEEP}"; do
+    if [ "$(stat -c %Y "$old")" -lt "$cutoff" ]; then
+      rm -f -- "$old"
+      log "deleted old dump $(basename "$old")"
+    fi
   done
 fi
 kept="$(find "$BACKUP_DIR" -maxdepth 1 -name 'masterdb-*.dump' | wc -l)"
-log "kept $kept dump(s) (limit $KEEP), $(du -sh "$BACKUP_DIR" | cut -f1) in $BACKUP_DIR"
+log "kept $kept dump(s) (retention $retention_days days, at least $MIN_KEEP), $(du -sh "$BACKUP_DIR" | cut -f1) in $BACKUP_DIR"

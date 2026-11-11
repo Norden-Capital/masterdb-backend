@@ -140,6 +140,13 @@ app:
   activity:
     retention: 365d
 
+  # Backups page (backups/). The VPS writes this file (deploy/backup/), and
+  # docker-compose.yml mounts its folder read-only into the container. The app
+  # never writes it and never runs anything on the server: actions are rows in
+  # backup_requests, carried out by the root-side helper on the VPS.
+  backups:
+    status-file: ${APP_BACKUPS_STATUS_FILE:/run/masterdb-backup/status.json}
+
   # Namecheap API (dns/namecheap/). The accounts (label, API user, username,
   # encrypted key) are saved in the app, not here. ClientIp must be this
   # server's public IPv4 and be whitelisted in Namecheap (Profile → Tools →

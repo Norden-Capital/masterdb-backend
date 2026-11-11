@@ -167,27 +167,48 @@ fi
 echo 'vm.swappiness=10' > /etc/sysctl.d/99-masterdb.conf
 sysctl -p /etc/sysctl.d/99-masterdb.conf
 
-echo "==> Nightly database backup + weekly restore test"
+echo "==> Nightly database backup, weekly restore test, Backups page helper"
 # The scripts and units live next to this file in deploy/backup/ (one copy, the
 # one in git, instead of a second copy pasted in here that could drift). Upload
 # the whole deploy/ folder, not just this script. Nothing runs yet on a fresh
-# server: the timers just fail harmlessly until the first deploy has started
-# the masterdb-postgres container.
+# server: the timers just fail harmlessly, and the control helper waits, until
+# the first deploy has started the containers.
 BACKUP_SRC="$(cd "$(dirname "$0")" && pwd)/backup"
-for f in masterdb-backup.sh masterdb-restore-test.sh masterdb-backup-status.py masterdb-backup.service masterdb-backup.timer \
-         masterdb-restore-test.service masterdb-restore-test.timer; do
+for f in masterdb-backup.sh masterdb-restore-test.sh masterdb-backup-status.py masterdb-backup-control.py \
+         masterdb-backup.service masterdb-backup.timer masterdb-restore-test.service masterdb-restore-test.timer \
+         masterdb-backup-control.service; do
   [ -f "$BACKUP_SRC/$f" ] || { echo "Missing $BACKUP_SRC/$f: upload the whole deploy/ folder."; exit 1; }
 done
 install -m 0755 -o root -g root "$BACKUP_SRC/masterdb-backup.sh" /usr/local/sbin/masterdb-backup
 install -m 0755 -o root -g root "$BACKUP_SRC/masterdb-restore-test.sh" /usr/local/sbin/masterdb-restore-test
 # Writes /var/backups/masterdb/status.json after every run (needs python3, part of Ubuntu).
 install -m 0755 -o root -g root "$BACKUP_SRC/masterdb-backup-status.py" /usr/local/sbin/masterdb-backup-status
-for u in masterdb-backup.service masterdb-backup.timer masterdb-restore-test.service masterdb-restore-test.timer; do
+# Carries out the Backups page's requests (allowlisted actions only, as root).
+install -m 0755 -o root -g root "$BACKUP_SRC/masterdb-backup-control.py" /usr/local/sbin/masterdb-backup-control
+# First install? Then switch the nightly timer on. On a re-run leave it as it
+# is: "Pause" on the Backups page disables it, and a re-run must not undo that.
+BACKUP_TIMER_NEW=no
+[ -f /etc/systemd/system/masterdb-backup.timer ] || BACKUP_TIMER_NEW=yes
+for u in masterdb-backup.service masterdb-backup.timer masterdb-restore-test.service masterdb-restore-test.timer \
+         masterdb-backup-control.service; do
   install -m 0644 -o root -g root "$BACKUP_SRC/$u" "/etc/systemd/system/$u"
 done
 install -d -m 700 -o root -g root /var/backups/masterdb
+# status.json for the app: mounted read-only into the backend (docker-compose.yml).
+install -d -m 755 -o root -g root /var/lib/masterdb-backup
+# Schedule and retention set from the Backups page (written by the helper; never sourced).
+install -d -m 755 -o root -g root /etc/masterdb-backup
+install -d -m 700 -o root -g root /var/lib/masterdb-backup-control
 systemctl daemon-reload
-systemctl enable --now masterdb-backup.timer masterdb-restore-test.timer
+if [ "$BACKUP_TIMER_NEW" = yes ]; then
+  systemctl enable --now masterdb-backup.timer
+fi
+systemctl enable --now masterdb-restore-test.timer
+# Restart so an updated helper takes over (it finishes a request in hand first).
+systemctl enable masterdb-backup-control.service
+systemctl restart masterdb-backup-control.service
+# Fill status.json now, so the app has something to show before the first run.
+/usr/local/sbin/masterdb-backup-status refresh || true
 
 echo "==> Firewall"
 # NOTE: Docker writes its own iptables rules, so a port published in

@@ -14,6 +14,10 @@ import static ca.nordencapital.masterdb.auth.permission.Action.VIEW;
  * The parts of MasterDB a permission is about, each with the actions that make
  * sense for it. Stored by name (V4__user_permissions.sql checks the names):
  * add new ones, never rename.
+ *
+ * <p>Some modules are Administration: only the Owner may use them and they can
+ * never be granted ({@link #grantable()} false). They stay in the enum so old
+ * grant rows still read, but such rows give nothing (V23).
  */
 public enum Module {
     DASHBOARD("Dashboard", EnumSet.of(VIEW)),
@@ -26,8 +30,10 @@ public enum Module {
     SEGMENTS("Segments", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
     SUPPRESSION("Suppression", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
     USERS("Users", EnumSet.of(VIEW, CREATE, EDIT, DELETE)),
-    ACTIVITY_LOG("Activity log", EnumSet.of(VIEW, EXPORT)),
-    BACKUPS("Backups", EnumSet.of(VIEW, RUN, DELETE)),
+    /** Administration: Owner only, not grantable (V23). */
+    ACTIVITY_LOG("Activity log", EnumSet.of(VIEW, EXPORT), false),
+    /** Administration: Owner only, not grantable (V23). */
+    BACKUPS("Backups", EnumSet.of(VIEW, RUN, DELETE), false),
     SETTINGS("Settings", EnumSet.of(VIEW, EDIT)),
     /** Namecheap account, domains, DNS records and DNS health (V8). */
     DNS("DNS management", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
@@ -36,10 +42,21 @@ public enum Module {
 
     private final String label;
     private final Set<Action> actions;
+    private final boolean grantable;
 
     Module(String label, Set<Action> actions) {
+        this(label, actions, true);
+    }
+
+    Module(String label, Set<Action> actions, boolean grantable) {
         this.label = label;
         this.actions = actions;
+        this.grantable = grantable;
+    }
+
+    /** False for Administration modules: Owner only, never in the catalogue, templates or grants. */
+    public boolean grantable() {
+        return grantable;
     }
 
     public String label() {

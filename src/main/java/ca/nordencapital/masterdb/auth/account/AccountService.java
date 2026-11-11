@@ -71,7 +71,7 @@ public class AccountService {
 
     /** 400 {@code INVALID_TWO_FACTOR_CODE} (in-session re-check: 400, not 401, the session is fine). */
     public static final class CodeIncorrect extends ApiException {
-        CodeIncorrect() {
+        public CodeIncorrect() {
             super(HttpStatus.BAD_REQUEST, ErrorCode.INVALID_TWO_FACTOR_CODE,
                     "The code is incorrect or was already used.", null);
         }

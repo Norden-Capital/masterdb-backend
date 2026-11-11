@@ -168,11 +168,16 @@ public class UsersController {
             return out;
         }
         for (String value : values) {
+            Permission p;
             try {
-                out.add(Permission.parse(value));
+                p = Permission.parse(value);
             } catch (IllegalArgumentException e) {
                 throw BadRequestException.validation("permissions", "unknown permission (MODULE:ACTION from the catalogue)");
             }
+            if (!p.grantable()) {
+                throw BadRequestException.validation("permissions", "only the Owner can use the activity log and backups");
+            }
+            out.add(p);
         }
         return out;
     }

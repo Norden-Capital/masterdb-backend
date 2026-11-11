@@ -28,10 +28,12 @@ public class PermissionController {
     }
 
     @Operation(summary = "Permission catalogue", description = "Modules with their actions, all actions, and the "
-            + "presets (templates) the editor offers. A permission is written MODULE:ACTION.")
+            + "presets (templates) the editor offers. A permission is written MODULE:ACTION. The Owner-only "
+            + "Administration modules (activity log, backups) are not listed: they cannot be granted.")
     @GetMapping("/catalogue")
     public Catalogue catalogue() {
         List<ModuleInfo> modules = Arrays.stream(Module.values())
+                .filter(Module::grantable)
                 .map(m -> new ModuleInfo(m.name(), m.label(),
                         m.actions().stream().map(a -> new ActionInfo(a.name(), a.label())).toList()))
                 .toList();

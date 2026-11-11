@@ -80,6 +80,12 @@ services:
       # which exists so Flyway owns migrations alone.
     volumes:
       - list_uploads:/var/lib/masterdb/uploads
+      # Backups page: the state the backup scripts on the host write
+      # (status.json), READ-ONLY. A folder, not the single file: the scripts
+      # replace the file atomically (new file + rename), which a single-file
+      # mount would not follow. The app never writes here and never runs
+      # anything on the host; actions go through the backup_requests table.
+      - /var/lib/masterdb-backup:/run/masterdb-backup:ro
     depends_on:
       db:
         condition: service_healthy

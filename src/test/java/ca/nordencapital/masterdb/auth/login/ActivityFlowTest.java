@@ -154,9 +154,10 @@ class ActivityFlowTest {
                 .contains("\"totalItems\":2");
         assertThat(client.send("GET", "/api/v1/activity?action=NOPE", owner, null).statusCode()).isEqualTo(400);
 
+        // Administration: Owner only, whatever the grants (see BackupFlowTest for old grant rows).
         assertThat(client.send("GET", "/api/v1/activity", member, null).statusCode()).isEqualTo(403);
-        grant(MEMBER, "ACTIVITY_LOG:VIEW");
-        assertThat(client.send("GET", "/api/v1/activity", member, null).statusCode()).isEqualTo(200);
+        grant(MEMBER, "CONTACTS:VIEW");
+        assertThat(client.send("GET", "/api/v1/activity", member, null).statusCode()).isEqualTo(403);
         assertThat(client.send("GET", "/api/v1/activity/export", member, null).statusCode()).isEqualTo(403);
     }
 

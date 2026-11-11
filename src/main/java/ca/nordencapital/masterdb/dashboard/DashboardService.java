@@ -1,6 +1,8 @@
 package ca.nordencapital.masterdb.dashboard;
 
 import ca.nordencapital.masterdb.auth.AuthProperties;
+import ca.nordencapital.masterdb.backups.BackupStatusReader;
+import ca.nordencapital.masterdb.backups.BackupViews;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Service;
@@ -17,10 +19,9 @@ import java.util.Map;
  * Counts for the dashboard, straight from the database. Only what exists
  * today; contacts and validation get their numbers when those modules exist.
  *
- * Not included on purpose: the last backup. Its status file
- * (/var/backups/masterdb/status.json) lives in a root-only folder on the
- * server, outside the backend container, so the app cannot read it without
- * root. Better no number than a made-up one.
+ * The last backup comes from the status file the VPS writes (mounted
+ * read-only, see backups/BackupStatusReader) and is only shown to the Owner:
+ * backups are Administration. Unknown (no file yet) = left out.
  */
 @Service
 public class DashboardService {
@@ -31,14 +32,22 @@ public class DashboardService {
     private final JdbcTemplate jdbc;
     private final Clock clock;
     private final Duration idleTimeout;
+    private final BackupStatusReader backups;
 
-    public DashboardService(JdbcTemplate jdbc, Clock clock, AuthProperties auth) {
+    public DashboardService(JdbcTemplate jdbc, Clock clock, AuthProperties auth, BackupStatusReader backups) {
         this.jdbc = jdbc;
         this.clock = clock;
         this.idleTimeout = auth.session().idleTimeout();
+        this.backups = backups;
     }
 
-    public record Summary(Instant generatedAt, Users users, long openSessions, Activity activity) {
+    /** {@code lastBackup}: Owner only, and only once the VPS has written a backup state. */
+    public record Summary(Instant generatedAt, Users users, long openSessions, Activity activity,
+            LastBackup lastBackup) {
+    }
+
+    /** The newest backup run: when it finished, whether it worked, its size. */
+    public record LastBackup(Instant at, Boolean ok, Long sizeBytes) {
     }
 
     /** People with an account; the Owner counts as active. */
@@ -51,7 +60,7 @@ public class DashboardService {
 
     /** One read-only transaction, so the numbers belong together. */
     @Transactional(readOnly = true)
-    public Summary summary() {
+    public Summary summary(boolean owner) {
         Instant now = clock.instant();
 
         Map<String, Long> byStatus = new HashMap<>();
@@ -79,6 +88,13 @@ public class DashboardService {
                 """, (rs, i) -> new Activity(rs.getLong(1), rs.getLong(2)),
                 Timestamp.from(dayAgo), Timestamp.from(weekAgo));
 
-        return new Summary(now, users, open == null ? 0 : open, activity);
+        LastBackup lastBackup = null;
+        if (owner) {
+            BackupViews.Status status = backups.read().status();
+            if (status.lastRunAt() != null) {
+                lastBackup = new LastBackup(status.lastRunAt(), status.lastOk(), status.lastSizeBytes());
+            }
+        }
+        return new Summary(now, users, open == null ? 0 : open, activity, lastBackup);
     }
 }

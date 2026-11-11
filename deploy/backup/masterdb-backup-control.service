@@ -1,0 +1,21 @@
+# Installed as /etc/systemd/system/masterdb-backup-control.service (see deploy/vps-setup.sh).
+# Carries out the Backups page's requests (table backup_requests) as root,
+# allowlisted actions only. Logs: journalctl -u masterdb-backup-control
+[Unit]
+Description=MasterDB backup control (Backups page requests)
+Wants=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/masterdb-backup-control
+Restart=always
+RestartSec=10
+# SIGTERM to the helper only: it finishes the request in hand (a restore must
+# not be cut in half), then exits. Child processes are left alone until then.
+KillMode=mixed
+TimeoutStopSec=2h
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

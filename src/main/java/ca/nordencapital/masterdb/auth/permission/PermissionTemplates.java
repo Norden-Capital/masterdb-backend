@@ -26,8 +26,8 @@ public final class PermissionTemplates {
                 new Template("OPERATOR", "Operator",
                         "Works with contacts, lists, validation and suppression; runs server checks.",
                         operator()),
-                new Template("ADMIN", "Admin", "Everything, including users, backups and settings.",
-                        Permission.all()));
+                new Template("ADMIN", "Admin", "Everything that can be granted, including users and settings. "
+                        + "The activity log and backups stay with the Owner.", Permission.grantableAll()));
     }
 
     private static SortedSet<Permission> viewer() {

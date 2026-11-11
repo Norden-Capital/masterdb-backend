@@ -65,5 +65,11 @@ public enum ActivityAction {
     LIST_IMPORT_FAILED,
     LIST_UPDATED,
     LIST_DELETED,
-    LIST_EXPORTED
+    LIST_EXPORTED,
+    /** Backups page: the Owner queued an action (details: action, request, backup). */
+    BACKUP_REQUESTED,
+    /** Backups page: a restore over the live database was refused (wrong 2FA code or file name). */
+    BACKUP_RESTORE_REFUSED,
+    /** Written by the VPS helper when it finished a request (details: action, request, status, message). */
+    BACKUP_REQUEST_FINISHED
 }

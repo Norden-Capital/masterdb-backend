@@ -185,13 +185,14 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
 | `SERVERS` | VIEW, CREATE, EDIT, DELETE, RUN (`V12__servers.sql`; replaced the unused `VALIDATION_SERVERS`, whose grants moved over) |
 | `MTA` | VIEW, CREATE, EDIT, DELETE, RUN (`V12__servers.sql`; nobody gets it automatically) |
 | `USERS` | VIEW, CREATE, EDIT, DELETE |
-| `ACTIVITY_LOG` | VIEW, EXPORT |
-| `BACKUPS` | VIEW, RUN, DELETE |
+| `ACTIVITY_LOG`, `BACKUPS` | **Not grantable** (Administration, Owner only since `V23`). Still in the enum so old rows read, but old rows give nothing and the catalogue, templates and editor leave them out (400 if sent) |
 | `SETTINGS` | VIEW, EDIT |
 | `DNS` | VIEW, CREATE, EDIT, DELETE, RUN (`V8__dns_namecheap_account.sql`; nobody gets it automatically) |
 | `LISTS` | VIEW, CREATE, EDIT, DELETE, EXPORT, RUN (`V19__lists.sql`; whoever had a `CONTACTS` action got the same `LISTS` action, since the Lists page used the Contacts permission before) |
 
 - **The Owner holds every permission** and needs no rows.
+- **Administration is Owner only:** the activity log and Backups (`@OwnerOnly` on the
+  controller) answer 403 `FORBIDDEN` to everyone else, whatever they were granted.
 - Any action on a module implies its VIEW (saved with it).
 - Controllers declare `@RequiresPermission(module = ..., action = ...)`; without it the
   answer is 403 `FORBIDDEN` (signed out stays 401). Changes apply on the next request.
@@ -581,8 +582,8 @@ only numbers that exist today:
 ```
 
 Open sessions use the same rule as sign-in (not revoked, before the absolute end, seen within the
-idle limit, account ACTIVE). The last backup is **not** included: its `status.json` is in a
-root-only folder on the server, outside the container.
+idle limit, account ACTIVE). **For the Owner only**, `lastBackup` `{at, ok, sizeBytes}` from the
+server's backup state (see "Backups page"); left out until the server has written one.
 
 #### Users, invitations, my account (M1.5)
 
@@ -713,10 +714,14 @@ Recorded: `LOGIN_SUCCEEDED`, `LOGIN_FAILED` (with a reason), `ACCOUNT_LOCKED`, `
 `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET`, `SESSION_REVOKED`, `SESSIONS_REVOKED`,
 `ACTIVITY_EXPORTED`.
 
-| Call | Permission |
+**Owner only** (Administration): everyone else gets 403, whatever their grants. What
+everyone does is still recorded. Backups add `BACKUP_REQUESTED`, `BACKUP_RESTORE_REFUSED` and
+`BACKUP_REQUEST_FINISHED` (written by the helper on the server).
+
+| Call | Who |
 | --- | --- |
-| `GET /api/v1/activity?action=&user=&q=&from=&to=&page=&size=&sort=occurredAt,asc` | ACTIVITY_LOG:VIEW |
-| `GET /api/v1/activity/export?...same filters` → `text/csv` (UTF-8 BOM, at most 100,000 rows, cells starting with `= + - @` are prefixed with `'`) | ACTIVITY_LOG:EXPORT; the export is itself logged |
+| `GET /api/v1/activity?action=&user=&q=&from=&to=&page=&size=&sort=occurredAt,asc` | Owner |
+| `GET /api/v1/activity/export?...same filters` → `text/csv` (UTF-8 BOM, at most 100,000 rows, cells starting with `= + - @` are prefixed with `'`) | Owner; the export is itself logged |
 
 Retention: entries older than `app.activity.retention` (365 days) are deleted daily at
 03:40 UTC (`ActivityQuery.prune`).
@@ -846,14 +851,14 @@ newest backup is tested automatically. The files are in `deploy/backup/`;
 
 | What | Where |
 | --- | --- |
-| Dumps | `/var/backups/masterdb/masterdb-YYYYmmdd-HHMMSS.dump` (root only: folder 700, files 600) |
+| Dumps | `/var/backups/masterdb/masterdb-YYYYmmdd-HHMMSS.dump` (scheduled), `...-manual.dump` ("Back up now"), `...-safety.dump` (made before a restore). Root only: folder 700, files 600 |
 | Format | `pg_dump -Fc`: compressed, restored with `pg_restore` |
-| When | Daily at 03:15 server time (Europe/Berlin), up to 10 min later at random. Missed runs (server off) catch up at boot |
-| Kept | The newest 14 dumps. Old ones are deleted only after a new dump has been written and checked, so a failing backup never deletes good ones. Manual runs count towards the 14 |
+| When | Daily at 03:15 server time (Europe/Berlin), up to 10 min later at random. Missed runs (server off) catch up at boot. Changeable from the Backups page (daily / weekly, time) |
+| Kept | 14 days (`RETENTION_DAYS` in `/etc/masterdb-backup/backup.env`, set from the Backups page, 1–365), but always the newest 3 whatever their age. Old ones are deleted only after a new dump has been written and checked, so a failing backup never deletes good ones |
 | Restore test | Sundays at 04:00: restores the newest dump into a throwaway container and compares `flyway_schema_history` with the live DB. Prints `PASS` or `FAIL` |
-| Scripts | `/usr/local/sbin/masterdb-backup`, `/usr/local/sbin/masterdb-restore-test`, `/usr/local/sbin/masterdb-backup-status` (writes `status.json`) |
-| Status | `/var/backups/masterdb/status.json`, rewritten after every backup and restore test (see below) |
-| Timers | `masterdb-backup.timer`, `masterdb-restore-test.timer` (units in `/etc/systemd/system/`) |
+| Scripts | `/usr/local/sbin/masterdb-backup`, `/usr/local/sbin/masterdb-restore-test`, `/usr/local/sbin/masterdb-backup-status` (writes `status.json`), `/usr/local/sbin/masterdb-backup-control` (Backups page helper) |
+| Status | `status.json` in `/var/backups/masterdb/` and, for the app, `/var/lib/masterdb-backup/` (see below) |
+| Timers | `masterdb-backup.timer`, `masterdb-restore-test.timer`; service `masterdb-backup-control` (units in `/etc/systemd/system/`) |
 
 **The dumps are on the same server as the database.** If the VPS is lost, so are they.
 A copy somewhere else is still to be set up (M0 follow-up).
@@ -881,13 +886,15 @@ A `FAIL` from the restore test saying the row counts differ right after a deploy
 added a migration is expected (the dump is older than the migration): run
 `systemctl start masterdb-backup`, then `masterdb-restore-test` again.
 
-#### status.json: the hook for the app
+#### status.json: what the app reads
 
-After every run (successful or not) both scripts update `/var/backups/masterdb/status.json`
-through `masterdb-backup-status`. **This file is the future integration point for the app:**
-a later Backups page (run now, pause, delete a backup, change the schedule, restore) will
-read its state from here, while the scripts and timers stay the engine that does the work.
-It holds no secrets and no data from the database. Example:
+After every run (successful or not) both scripts update `status.json` through
+`masterdb-backup-status`, and the Backups page helper refreshes it after each action and
+once a minute. **This file is how the app learns the backup state** (Backups page,
+dashboard); the scripts and timers stay the engine that does the work. It holds no secrets
+and no data from the database. It is written twice: next to the dumps, and to
+`/var/lib/masterdb-backup/status.json` (folder 755), which `docker-compose.yml` mounts
+**read-only** into the backend at `/run/masterdb-backup`. Example (shortened):
 
 ```json
 {
@@ -897,7 +904,10 @@ It holds no secrets and no data from the database. Example:
   "lastRestoreTest": { "at": "2026-11-06T17:45:07Z", "ok": true,
                        "detail": "PASS: masterdb-20261106-184505.dump restored, flyway_schema_history rows 0 = live 0, 1 tables, 11s" },
   "schedule": { "backup": ["*-*-* 03:15:00"], "restoreTest": ["Sun *-*-* 04:00:00"] },
-  "backups": [ { "file": "masterdb-20261106-184505.dump", "sizeBytes": 2503, "createdAt": "2026-11-06T17:45:06Z" } ],
+  "backupSchedule": { "schedule": "DAILY", "time": "03:15", "weekday": null },
+  "paused": false, "nextRunAt": "2026-11-07T02:17:48Z", "offsite": null,
+  "backups": [ { "file": "masterdb-20261106-184505.dump", "sizeBytes": 2503, "createdAt": "2026-11-06T17:45:06Z",
+                 "kind": "NIGHTLY", "ok": true, "offsiteCopied": false } ],
   "updatedAt": "2026-11-06T17:45:18Z"
 }
 ```
@@ -905,16 +915,119 @@ It holds no secrets and no data from the database. Example:
 - Times are UTC (ISO-8601). `backups` is newest first and is re-read from the folder on every write.
 - On a failed backup, `ok` is `false`, `file`/`sizeBytes` are `null` and `error` says why
   (details in `journalctl -u masterdb-backup`). `detail` of the restore test is its PASS/FAIL line.
-- `retentionDays` is the number of dumps kept; with one dump a day that is days.
-- `schedule` is read from the timers (`OnCalendar`, drop-in overrides included), so it stays right
-  if the schedule is changed with `systemctl edit masterdb-backup.timer`.
-- Written atomically (temp file + rename), so a reader never sees half a file. Mode 644, but the
-  folder is root-only (700): the backend container cannot read it yet. Giving the app access
-  (e.g. a read-only mount of this one file) is part of building the Backups page.
+- `retentionDays` comes from `/etc/masterdb-backup/backup.env` (default 14).
+- `schedule` is read from the timers (`OnCalendar`, drop-in overrides included); `backupSchedule`
+  is that read as DAILY/WEEKLY + time (null for a hand-made schedule it cannot read).
+  `paused` = the backup timer is disabled; `nextRunAt` from `systemctl list-timers`.
+- `offsite` stays `null` until an off-site copy exists (M10.6).
+- Written atomically (temp file + rename), so a reader never sees half a file. The mount is the
+  folder, not the file: a single-file bind mount would keep showing the old file after a rename.
 
 ```bash
 jq . /var/backups/masterdb/status.json      # pretty-print it on the VPS
 ```
+
+#### Backups page (M10.3–M10.5)
+
+The app shows the backup state and lets the **Owner** act on it. **The app never runs a
+command on the server.** An action is only a row in the table `backup_requests`
+(`V23__backup_requests.sql`); `masterdb-backup-control` (a root service on the VPS) carries it
+out and writes the result back.
+
+```
+Owner ──► API (202 + request row) ──► backup_requests (QUEUED)
+                                            │  polled every 5 s through docker exec … psql
+                                            ▼
+          masterdb-backup-control (root): checks again, runs ONE allowlisted action
+                                            │
+               RUNNING → DONE / FAILED + message, activity-log entry, status.json refreshed
+```
+
+Why a table and not a request file: the container then needs **no writable folder on the
+host at all**. The worst a compromised app can do is queue one of the seven actions; the
+database constraints and the helper both check every value again.
+
+| Call (all Owner only; others 403) | Does |
+| --- | --- |
+| `GET /api/v1/backups` | `{status, items, requests}`: state from `status.json`, the dumps (newest first), the last 20 requests |
+| `POST /api/v1/backups/run` | A MANUAL backup now |
+| `POST /api/v1/backups/pause` / `resume` | Disable / enable the scheduled backups (the timer) |
+| `PUT /api/v1/backups/settings` `{schedule: DAILY\|WEEKLY, time: "HH:mm", weekday: MON..SUN\|null, retentionDays: 1..365}` | New schedule (timer drop-in) and retention |
+| `DELETE /api/v1/backups/{id}` | Deletes one dump; 409 for the only one left |
+| `POST /api/v1/backups/{id}/restore-test` | Restores it into a throwaway container (the live database is not touched) |
+| `POST /api/v1/backups/{id}/restore` `{confirm: "<fileName>", code: "<6 digits>"}` | Restore over the live database (below) |
+
+- Every action answers **202** with its request row
+  `{id, action, backupId, status: QUEUED, message, createdAt, finishedAt, by}`. Poll `GET` for
+  the outcome (usually seconds; a restore takes minutes).
+- **One action at a time:** 409 `CONFLICT` while another is QUEUED or RUNNING (also enforced by
+  a unique index).
+- `{id}` is the file name without `.dump` (`masterdb-20261110-031702`, `...-manual`,
+  `...-safety`); anything else, or one not in the current list, is 404.
+- Every request is in the activity log (`BACKUP_REQUESTED`, and `BACKUP_REQUEST_FINISHED` from
+  the helper with the outcome).
+
+**Restore over the live database**: the typed `confirm` must equal the file name exactly
+(400 `VALIDATION_FAILED`), and `code` must be a current authenticator code
+(400 `INVALID_TWO_FACTOR_CODE`; a code works once). Both refusals are logged
+(`BACKUP_RESTORE_REFUSED`). The helper then:
+
+1. makes a **SAFETY** backup of the live database (fails → nothing changed);
+2. stops the backend container (the site is down for a minute or more);
+3. renames the live database to `masterdb_pre_restore_<time>` and restores the dump into a
+   new `masterdb` (single transaction);
+4. starts the backend and waits until `/actuator/health` is UP (Flyway may migrate an older
+   dump forward);
+5. on success drops the renamed original (the safety backup holds it). On **any failure** in
+   3–4 it puts the renamed original back (or, if that is gone, restores the safety backup)
+   and starts the app; the request says what happened.
+
+The restore's own row did not exist when the dump was taken, so the helper writes it back
+afterwards, and marks rows that were active in the dump as FAILED ("state from the restored
+backup"). Everything else written after the dump, the activity log included, is gone: that is
+what a restore means. If the server dies mid-restore, the helper finds its marker
+(`/var/lib/masterdb-backup-control/`) at start and puts the original back.
+
+The helper only ever runs these actions, with argument lists (no shell), and checks each
+value again: request id digits only, backup a bare file name matching the pattern (never a
+path; must be a real file in the backup folder), time `HH:MM`, weekday `MON`..`SUN`,
+retention 1–365. Anything else: FAILED "refused: …", nothing run.
+
+```bash
+journalctl -u masterdb-backup-control -f                 # what the helper does, live
+systemctl status masterdb-backup-control
+python3 deploy/backup/test_masterdb_backup_control.py    # the helper's checks, on any PC
+```
+
+#### Installing the Backups page on the server
+
+Once, after this change is merged; the deploy only updates the app. As root on the VPS, from
+an up-to-date copy of `deploy/` (e.g. `scp -r deploy root@<vps>:/root/`):
+
+1. Install the scripts, units and folders. Only the backup part, by hand (the whole
+   `bash deploy/vps-setup.sh` does the same and more: apt upgrade, firewall, Caddy; safe to
+   re-run, and it does not unpause a paused timer):
+   ```bash
+   cd /root/deploy/backup
+   install -m 0755 masterdb-backup.sh /usr/local/sbin/masterdb-backup
+   install -m 0755 masterdb-restore-test.sh /usr/local/sbin/masterdb-restore-test
+   install -m 0755 masterdb-backup-status.py /usr/local/sbin/masterdb-backup-status
+   install -m 0755 masterdb-backup-control.py /usr/local/sbin/masterdb-backup-control
+   install -m 0644 masterdb-backup-control.service /etc/systemd/system/
+   install -d -m 755 /var/lib/masterdb-backup /etc/masterdb-backup
+   install -d -m 700 /var/lib/masterdb-backup-control
+   systemctl daemon-reload
+   masterdb-backup-status refresh && jq '.paused, .backupSchedule, (.backups|length)' /var/lib/masterdb-backup/status.json
+   ```
+2. Deploy the app (push to `main`): it brings `V23` and the read-only mount in
+   `docker-compose.yml`. Check: `docker exec masterdb-backend ls -l /run/masterdb-backup/`.
+3. Start the helper **after** the deploy (it waits for the `backup_requests` table):
+   ```bash
+   systemctl enable --now masterdb-backup-control
+   journalctl -u masterdb-backup-control -n 5    # "database reachable, waiting for requests"
+   ```
+4. From the Backups page: Back up now → DONE; Test restore on it → DONE (PASS). A restore over
+   live only when you mean it.
 
 #### Restore manually: into a scratch database first
 

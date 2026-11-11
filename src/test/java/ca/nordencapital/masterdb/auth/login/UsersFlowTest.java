@@ -215,7 +215,7 @@ class UsersFlowTest {
                 "{\"email\":\"x@example.com\",\"permissions\":[\"CONTACTS:VIEW\"]}").statusCode()).isEqualTo(201);
 
         String jane = id(MEMBER);
-        assertThat(put("/api/v1/users/" + jane + "/permissions", admin, "{\"permissions\":[\"BACKUPS:RUN\"]}")
+        assertThat(put("/api/v1/users/" + jane + "/permissions", admin, "{\"permissions\":[\"CONTACTS:EXPORT\"]}")
                 .statusCode()).isEqualTo(403);
         HttpResponse<String> ok = put("/api/v1/users/" + jane + "/permissions", admin,
                 "{\"permissions\":[\"CONTACTS:VIEW\"]}");
