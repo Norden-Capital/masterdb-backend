@@ -13,6 +13,7 @@ import ca.nordencapital.masterdb.validation.bulk.ResultsService.Status;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.paging.PageParams;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.WorkspaceScoped;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletResponse;
@@ -37,6 +38,7 @@ import java.util.UUID;
 /** Results of the bulk jobs: addresses per job, exports, and List status across every job. */
 @Tag(name = "Validation")
 @RestController
+@WorkspaceScoped
 @RequestMapping("/api/v1/validation")
 public class ResultsController {
 

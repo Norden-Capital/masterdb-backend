@@ -59,7 +59,7 @@ public class UploadFinish {
                 d.put("list", l.publicId().toString());
                 d.put("bytes", bytes);
                 d.put("source", l.source().name());
-                activity.record(ActivityAction.LIST_UPLOADED, caller == null ? Party.label("MasterDB")
+                activity.recordIn(l.workspaceId(), ActivityAction.LIST_UPLOADED, caller == null ? Party.label("MasterDB")
                         : Party.of(caller), Party.label(l.name()), d);
             }
         });

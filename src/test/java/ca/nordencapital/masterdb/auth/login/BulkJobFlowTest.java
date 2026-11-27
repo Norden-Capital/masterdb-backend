@@ -159,8 +159,8 @@ class BulkJobFlowTest extends ValidationFlowTestBase {
         SMTP.recipient("a@other.test", "250 Ok").recipient("b@other.test", "550 5.1.1 User unknown");
         // As left by a backend that died mid-job: RUNNING, one address done, one claimed by a worker that is gone.
         String id = jdbc.queryForObject("insert into validation_jobs (name, status, total, pending, valid, "
-                + "created_at, started_at, updated_at) values ('Before restart', 'RUNNING', 2, 1, 1, now(), now(), "
-                + "now()) returning public_id", String.class);
+                + "created_at, started_at, updated_at, workspace_id) values ('Before restart', 'RUNNING', 2, 1, 1, "
+                + "now(), now(), now(), " + DnsFlowTestBase.LOANS + ") returning public_id", String.class);
         long jobId = jdbc.queryForObject("select id from validation_jobs", Long.class);
         jdbc.update("insert into validation_job_servers (job_id, server_id) select ?, id from servers where name = "
                 + "'probe1'", jobId);

@@ -15,6 +15,7 @@ import ca.nordencapital.masterdb.lists.ListService.UpdateRequest;
 import ca.nordencapital.masterdb.validation.bulk.ResultsController;
 import ca.nordencapital.masterdb.web.paging.PageParams;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.WorkspaceScoped;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletResponse;
@@ -45,6 +46,7 @@ import java.util.UUID;
 /** List management: the lists, one list with its parts and members, edit, delete, export. */
 @Tag(name = "Lists")
 @RestController
+@WorkspaceScoped
 @RequestMapping("/api/v1/lists")
 public class ListController {
 

@@ -42,14 +42,13 @@ class PermissionTest {
     }
 
     @Test
-    void templatesAreValidPresets() {
+    void theOnlyPresetIsFullAccessWithoutTheOwnerPages() {
         assertThat(PermissionTemplates.all()).extracting(PermissionTemplates.Template::key)
-                .containsExactly("VIEWER", "OPERATOR", "ADMIN");
-        PermissionTemplates.all().forEach(t ->
-                assertThat(Permission.withImpliedView(t.permissions())).isEqualTo(t.permissions()));
-        PermissionTemplates.Template viewer = PermissionTemplates.all().getFirst();
-        assertThat(viewer.permissions()).allMatch(p -> p.action() == Action.VIEW)
-                .noneMatch(p -> p.module() == Module.USERS);
+                .containsExactly("FULL_ACCESS");
+        PermissionTemplates.Template full = PermissionTemplates.all().getFirst();
+        assertThat(full.permissions()).isEqualTo(Permission.grantableAll())
+                .noneMatch(p -> p.module() == Module.ACTIVITY_LOG || p.module() == Module.BACKUPS);
+        assertThat(Permission.withImpliedView(full.permissions())).isEqualTo(full.permissions());
     }
 
     @Test

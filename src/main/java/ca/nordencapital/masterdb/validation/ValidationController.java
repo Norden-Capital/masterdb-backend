@@ -9,6 +9,7 @@ import ca.nordencapital.masterdb.validation.SingleCheckService.Filter;
 import ca.nordencapital.masterdb.validation.ValidationServers.Option;
 import ca.nordencapital.masterdb.web.paging.PageParams;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.WorkspaceScoped;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import ca.nordencapital.masterdb.activity.ActivityAction;
@@ -100,6 +101,7 @@ public class ValidationController {
             + "about a minute when mail servers are slow. 409 SERVER_NOT_READY with the reason, 424 SSH_FAILED if "
             + "the server can't be reached. Saved in the history.")
     @RequiresPermission(module = Module.VALIDATION, action = Action.RUN)
+    @WorkspaceScoped
     @PostMapping("/checks")
     public CheckView check(@AuthenticationPrincipal AuthPrincipal caller, @Validated @RequestBody CheckRequest body) {
         return checks.check(caller, body.email(), body.serverId());
@@ -108,6 +110,7 @@ public class ValidationController {
     @Operation(summary = "History of single checks", description = "Newest first; `q` searches the email, "
             + "`category` filters. Kept 90 days.")
     @RequiresPermission(module = Module.VALIDATION, action = Action.VIEW)
+    @WorkspaceScoped
     @GetMapping("/checks")
     public PageResponse<CheckView> history(@RequestParam(required = false) String q,
             @RequestParam(required = false) Category category, @ParameterObject PageParams params) {
@@ -117,6 +120,7 @@ public class ValidationController {
 
     @Operation(summary = "One check", description = "With the SMTP conversation.")
     @RequiresPermission(module = Module.VALIDATION, action = Action.VIEW)
+    @WorkspaceScoped
     @GetMapping("/checks/{id}")
     public CheckView get(@PathVariable UUID id) {
         return checks.get(id);

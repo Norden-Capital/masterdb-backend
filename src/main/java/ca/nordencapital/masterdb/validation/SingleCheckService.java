@@ -9,6 +9,7 @@ import ca.nordencapital.masterdb.validation.engine.SmtpProber;
 import ca.nordencapital.masterdb.validation.engine.SmtpProber.Verdict;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -86,6 +87,7 @@ public class SingleCheckService {
         EmailAddress email = EmailAddress.parse(rawEmail).orElseThrow(() ->
                 BadRequestException.validation("email", "is not a valid email address"));
         Server s = servers.ready(serverId);
+        long workspaceId = CurrentWorkspace.id();
         Instant started = clock.instant();
         long t0 = System.nanoTime();
         Verdict v;
@@ -109,26 +111,32 @@ public class SingleCheckService {
         var i = s.item();
         jdbc.update("insert into validation_checks (public_id, email, domain, server_id, server_name, server_ip, "
                         + "helo_host, mail_from, category, smtp_code, mx_host, reason, reply, transcript, duration_ms, "
-                        + "actor_public_id, actor_label, created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        + "actor_public_id, actor_label, created_at, workspace_id) "
+                        + "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 id, email.address(), email.domain(), s.id(), i.name(), i.ip(), i.heloHost(), i.mailFrom(),
                 v.category().name(), v.code(), cut(v.mx(), 253), cut(v.reason(), 500), cut(v.reply(), 500),
                 String.join("\n", v.transcript()), ms, caller.userPublicId(), cut(caller.email(), 254),
-                Timestamp.from(started));
+                Timestamp.from(started), workspaceId);
         log.info("single check through server {}: {} ({} ms)", i.publicId(), v.category(), ms);
         return get(id);
     }
 
+    /** One check of the history; in the current workspace only (404 / 403 otherwise, like lists and jobs). */
     public CheckView get(UUID publicId) {
-        List<CheckView> found = jdbc.query(SELECT + " where c.public_id = ?", ROW, publicId);
-        if (found.isEmpty()) {
+        List<Long> workspace = jdbc.queryForList("select workspace_id from validation_checks where public_id = ?",
+                Long.class, publicId);
+        if (workspace.isEmpty()) {
             throw new ca.nordencapital.masterdb.web.error.NotFoundException("This check is not in the history.");
         }
-        return found.getFirst();
+        CurrentWorkspace.check(workspace.getFirst(), "This check is not in this workspace's history.");
+        return jdbc.query(SELECT + " where c.public_id = ?", ROW, publicId).getFirst();
     }
 
     public PageResponse<CheckView> history(Filter f, Pageable pageable) {
         List<Object> args = new ArrayList<>();
         List<String> parts = new ArrayList<>();
+        parts.add("c.workspace_id = ?");
+        args.add(CurrentWorkspace.id());
         if (f.q() != null && !f.q().isBlank()) {
             parts.add("lower(c.email) like ? escape '\\'");
             args.add("%" + f.q().trim().toLowerCase(Locale.ROOT).replace("\\", "\\\\").replace("%", "\\%")
@@ -138,7 +146,7 @@ public class SingleCheckService {
             parts.add("c.category = ?");
             args.add(f.category().name());
         }
-        String where = parts.isEmpty() ? "" : " where " + String.join(" and ", parts);
+        String where = " where " + String.join(" and ", parts);
         Long total = jdbc.queryForObject("select count(*) from validation_checks c" + where, Long.class,
                 args.toArray());
         StringBuilder order = new StringBuilder(" order by ");

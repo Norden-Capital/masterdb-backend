@@ -349,7 +349,8 @@ public class DriveDownloader implements DisposableBean {
             int n = jdbc.update("update lists set status = 'FAILED', message = ?, updated_at = ? where id = ? and "
                     + "status = 'DOWNLOADING'", message, Timestamp.from(clock.instant()), id);
             if (n == 1) {
-                activity.record(ActivityAction.LIST_IMPORT_FAILED, Party.label("MasterDB"), Party.label(l.name()),
+                activity.recordIn(l.workspaceId(), ActivityAction.LIST_IMPORT_FAILED, Party.label("MasterDB"),
+                        Party.label(l.name()),
                         Map.of("list", l.publicId().toString(), "reason", message.length() > 300
                                 ? message.substring(0, 300) : message));
             }

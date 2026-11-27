@@ -66,6 +66,10 @@ public enum ErrorCode {
     UPLOAD_OFFSET_MISMATCH,
     /** Lists: the server's disk is too full for this file right now. */
     STORAGE_FULL,
+    /** Workspaces: this needs a workspace and the sign-in has none (not chosen yet, or the Owner took it away). Choose one. */
+    WORKSPACE_REQUIRED,
+    /** Workspaces: a workspace can't be deleted while it holds lists, validation jobs or checks. */
+    WORKSPACE_IN_USE,
     METHOD_NOT_ALLOWED,
     NOT_ACCEPTABLE,
     CONFLICT,

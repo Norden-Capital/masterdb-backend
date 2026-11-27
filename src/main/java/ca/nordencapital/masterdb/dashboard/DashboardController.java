@@ -25,10 +25,11 @@ public class DashboardController {
 
     @Operation(summary = "Start page counts", description = "Only numbers MasterDB really has today: users by "
             + "status, open sessions, activity log entries in the last 24 hours and 7 days. Counted from the "
-            + "database at the moment of the call. For the Owner also lastBackup (from the VPS's backup state).")
+            + "database at the moment of the call. For the Owner also lastBackup (from the VPS's backup state). "
+            + "`workspace`: the current workspace's lists, addresses, jobs and checks (left out without a workspace).")
     @RequiresPermission(module = Module.DASHBOARD, action = Action.VIEW)
     @GetMapping("/summary")
     public DashboardService.Summary summary(@AuthenticationPrincipal AuthPrincipal me) {
-        return dashboard.summary(me != null && me.owner());
+        return dashboard.summary(me != null && me.owner(), me == null ? null : me.workspace());
     }
 }

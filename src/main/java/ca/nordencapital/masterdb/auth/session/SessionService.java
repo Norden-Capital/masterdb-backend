@@ -4,13 +4,18 @@ import ca.nordencapital.masterdb.auth.AuthProperties;
 import ca.nordencapital.masterdb.auth.permission.PermissionService;
 import ca.nordencapital.masterdb.auth.user.User;
 import ca.nordencapital.masterdb.auth.user.UserStatus;
+import ca.nordencapital.masterdb.workspace.WorkspaceRef;
+import ca.nordencapital.masterdb.workspace.WorkspaceService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -34,10 +39,12 @@ public class SessionService {
     private final PermissionService permissions;
     private final AuthProperties.Session settings;
     private final Clock clock;
+    private final WorkspaceService workspaces;
 
     public SessionService(UserSessionRepository sessions, PermissionService permissions, AuthProperties properties,
-            Clock clock) {
+            Clock clock, WorkspaceService workspaces) {
         this.sessions = sessions;
+        this.workspaces = workspaces;
         this.permissions = permissions;
         this.settings = properties.session();
         this.clock = clock;
@@ -45,13 +52,17 @@ public class SessionService {
 
     /**
      * A new session for {@code user}. The returned token goes into the cookie
-     * and nowhere else: it is not stored, logged or returned again.
+     * and nowhere else: it is not stored, logged or returned again. It starts in
+     * the workspace used last (or the first one the user may use); the website
+     * still lets the user choose when there are several.
      */
     @Transactional
     public IssuedSession start(User user, String ip, String userAgent) {
         String token = SessionTokens.generate();
+        WorkspaceRef first = workspaces.initialFor(user.getId(), user.isOwner());
         UserSession session = sessions.save(UserSession.start(user, SessionTokens.hash(token), clock.instant(),
-                settings.absoluteTimeout(), truncate(ip, IP_MAX), truncate(userAgent, USER_AGENT_MAX)));
+                settings.absoluteTimeout(), truncate(ip, IP_MAX), truncate(userAgent, USER_AGENT_MAX),
+                first == null ? null : first.id()));
         return new IssuedSession(token, session.getPublicId(), session.getExpiresAt());
     }
 
@@ -59,6 +70,11 @@ public class SessionService {
      * The caller behind a cookie's token, or empty when the token is unknown,
      * revoked, expired, idle too long, or its user can no longer sign in.
      * Moves {@code last_seen_at} forward at most once per touch interval.
+     *
+     * <p>The workspaces the user may use are read again on every request, so a
+     * workspace the Owner takes away is gone at once: a session working in it
+     * is left with no workspace (403 {@code WORKSPACE_REQUIRED} until another is
+     * chosen).
      */
     @Transactional
     public Optional<AuthPrincipal> authenticate(String token) {
@@ -78,8 +94,14 @@ public class SessionService {
         if (!now.isBefore(session.getLastSeenAt().plus(settings.touchInterval()))) {
             sessions.touch(session.getId(), now);
         }
+        List<WorkspaceRef> allowed = workspaces.allowed(user.getId(), user.isOwner());
+        WorkspaceRef current = session.getWorkspaceId() == null ? null : allowed.stream()
+                .filter(w -> w.id() == session.getWorkspaceId()).findFirst().orElse(null);
+        Set<Long> allowedIds = new HashSet<>();
+        allowed.forEach(w -> allowedIds.add(w.id()));
         return Optional.of(new AuthPrincipal(user.getId(), user.getPublicId(), user.getEmail(), user.getFullName(),
-                user.isOwner(), session.getId(), session.getPublicId(), permissions.effective(user)));
+                user.isOwner(), session.getId(), session.getPublicId(), permissions.effective(user), current,
+                allowedIds));
     }
 
     /** Ends one session. Ending an ended session changes nothing. */

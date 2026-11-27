@@ -135,7 +135,11 @@ class DashboardFlowTest {
         assertThat(logins24).isEqualTo(count("select count(*) from activity_log") - 2);
         assertThat(body).contains("\"activity\":{\"last24Hours\":" + logins24 + ",\"last7Days\":" + logins7 + "}");
         assertThat(logins7).isEqualTo(logins24 + 1);
-        assertThat(body).doesNotContain("backup", "contacts", "validation");
+        assertThat(body).doesNotContain("backup", "contacts");
+        // Lists and validation: the numbers of the workspace the Owner works in (Loans, empty here).
+        assertThat(body).contains("\"workspace\":{\"publicId\":", "\"name\":\"Loans\",\"lists\":0,"
+                + "\"listAddresses\":0,\"validationJobs\":0,\"runningJobs\":0,\"checkedLast7Days\":0,"
+                + "\"singleChecksLast7Days\":0}");
     }
 
     @Test

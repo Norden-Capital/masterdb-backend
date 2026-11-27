@@ -71,5 +71,13 @@ public enum ActivityAction {
     /** Backups page: a restore over the live database was refused (wrong 2FA code or file name). */
     BACKUP_RESTORE_REFUSED,
     /** Written by the VPS helper when it finished a request (details: action, request, status, message). */
-    BACKUP_REQUEST_FINISHED
+    BACKUP_REQUEST_FINISHED,
+    /** A user moved to another workspace (the entry's workspace is the new one; details.from the old one). */
+    WORKSPACE_SWITCHED,
+    /** Owner: a workspace (business) was added, renamed or deleted. */
+    WORKSPACE_CREATED,
+    WORKSPACE_RENAMED,
+    WORKSPACE_DELETED,
+    /** Owner: the workspaces an Admin may use changed (details: before, after). */
+    USER_WORKSPACES_CHANGED
 }

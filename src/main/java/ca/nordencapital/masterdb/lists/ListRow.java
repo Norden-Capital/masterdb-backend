@@ -13,14 +13,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** One row of {@code lists}, as stored (internal id included: never sent to the API). */
+/** One row of {@code lists}, as stored (internal ids included: never sent to the API). */
 public record ListRow(long id, UUID publicId, String name, String esp, String country, String vertical,
         boolean removeDuplicates, int splitSize, Source source, String sourceName, Status status, String message,
         Long fileSize, long received, String delimiter, Boolean hasHeader, Integer emailColumn, List<String> columns,
         String importPhase, long importDone, long importTotal, long totalLines, long invalid, long duplicates,
         long inOtherLists, int records, int parts, Instant importStartedAt, Instant importedAt,
         Map<String, Integer> validationCounts, Instant validatedAt, UUID actorPublicId, String actorLabel,
-        Instant createdAt, Instant updatedAt) {
+        Instant createdAt, Instant updatedAt, long workspaceId) {
 
     /** Where the file came from. */
     public enum Source { FILE, DRIVE }
@@ -55,7 +55,7 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
                 ts(rs.getTimestamp("import_started_at")), ts(rs.getTimestamp("imported_at")),
                 counts(rs.getString("validation_counts")), ts(rs.getTimestamp("validated_at")),
                 rs.getObject("actor_public_id", UUID.class), rs.getString("actor_label"),
-                ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")));
+                ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")), rs.getLong("workspace_id"));
     }
 
     /** A jsonb array of strings (NULL stays null). */

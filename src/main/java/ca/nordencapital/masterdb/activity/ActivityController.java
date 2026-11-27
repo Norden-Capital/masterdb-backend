@@ -54,15 +54,18 @@ public class ActivityController {
     }
 
     @Operation(summary = "Activity log", description = "Filters: action (repeatable), user (public id, actor or "
-            + "target), q (text in emails), from / to (ISO instants, to exclusive). Sort: occurredAt (default desc).")
+            + "target), q (text in emails), from / to (ISO instants, to exclusive), workspace (public id: entries made "
+            + "while working in it; each entry has workspacePublicId and workspaceName, null outside any "
+            + "workspace). Sort: occurredAt (default desc).")
     @GetMapping
     public PageResponse<Entry> list(@ParameterObject PageParams params,
             @RequestParam(required = false) List<String> action, @RequestParam(required = false) UUID user,
             @RequestParam(required = false) String q, @RequestParam(required = false) Instant from,
-            @RequestParam(required = false) Instant to) {
+            @RequestParam(required = false) Instant to, @RequestParam(required = false) UUID workspace) {
         Pageable pageable = params.toPageable(Set.of("occurredAt"), Sort.by("occurredAt").descending());
         boolean ascending = pageable.getSort().stream().anyMatch(Sort.Order::isAscending);
-        ActivityQuery.Page page = query.list(filter(action, user, q, from, to), pageable.getPageNumber(),
+        ActivityQuery.Page page = query.list(filter(action, user, q, from, to, workspace),
+                pageable.getPageNumber(),
                 pageable.getPageSize(), ascending);
         return PageResponse.from(new PageImpl<>(page.items(), pageable, page.total()));
     }
@@ -74,8 +77,9 @@ public class ActivityController {
     public void export(@AuthenticationPrincipal AuthPrincipal me,
             @RequestParam(required = false) List<String> action, @RequestParam(required = false) UUID user,
             @RequestParam(required = false) String q, @RequestParam(required = false) Instant from,
-            @RequestParam(required = false) Instant to, HttpServletResponse response) throws IOException {
-        Filter filter = filter(action, user, q, from, to);
+            @RequestParam(required = false) Instant to, @RequestParam(required = false) UUID workspace,
+            HttpServletResponse response) throws IOException {
+        Filter filter = filter(action, user, q, from, to, workspace);
         String name = "activity-log-" + DateTimeFormatter.ISO_LOCAL_DATE.format(clock.instant().atZone(
                 java.time.ZoneOffset.UTC)) + ".csv";
         response.setContentType("text/csv; charset=UTF-8");
@@ -91,11 +95,12 @@ public class ActivityController {
                 csv(e.details().toString())) + "\r\n"));
         activity.record(ActivityAction.ACTIVITY_EXPORTED, ActivityLog.Party.of(me), null,
                 Map.of("rows", rows, "filtered", action != null || user != null || q != null || from != null
-                        || to != null));
+                        || to != null || workspace != null));
         out.flush();
     }
 
-    private static Filter filter(List<String> action, UUID user, String q, Instant from, Instant to) {
+    private static Filter filter(List<String> action, UUID user, String q, Instant from, Instant to,
+            UUID workspace) {
         List<ActivityAction> actions = new ArrayList<>();
         if (action != null) {
             for (String a : action) {
@@ -114,7 +119,7 @@ public class ActivityController {
         if (q != null && q.length() > 254) {
             throw BadRequestException.validation("q", "must be at most 254 characters");
         }
-        return new Filter(actions, user, q, from, to);
+        return new Filter(actions, user, q, from, to, workspace);
     }
 
     private static String str(Object value) {

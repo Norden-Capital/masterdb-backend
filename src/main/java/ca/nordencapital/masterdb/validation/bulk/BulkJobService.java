@@ -17,6 +17,7 @@ import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.error.ConflictException;
 import ca.nordencapital.masterdb.web.error.NotFoundException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.springframework.data.domain.Pageable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -96,7 +97,7 @@ public class BulkJobService {
     record Job(long id, UUID publicId, String name, String source, Status status, int total, int pending, int valid,
             int bounce, int softBounce, int reject, int catchAll, int unknown, int duplicates, int invalid,
             int retries, String message, String actorLabel, Instant createdAt, Instant startedAt,
-            Instant finishedAt, Long listId, Integer listPart) {
+            Instant finishedAt, Long listId, Integer listPart, long workspaceId) {
     }
 
     static final RowMapper<Job> JOB = (rs, n) -> new Job(rs.getLong("id"), rs.getObject("public_id", UUID.class),
@@ -105,7 +106,8 @@ public class BulkJobService {
             rs.getInt("reject"), rs.getInt("catch_all"), rs.getInt("unknown"), rs.getInt("duplicates"),
             rs.getInt("invalid"), rs.getInt("retries"), rs.getString("message"), rs.getString("actor_label"),
             ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("started_at")),
-            ts(rs.getTimestamp("finished_at")), (Long) rs.getObject("list_id"), (Integer) rs.getObject("list_part"));
+            ts(rs.getTimestamp("finished_at")), (Long) rs.getObject("list_id"), (Integer) rs.getObject("list_part"),
+            rs.getLong("workspace_id"));
 
     // ---- start -------------------------------------------------------------------
 
@@ -175,12 +177,13 @@ public class BulkJobService {
         Instant now = clock.instant();
         Timestamp t = Timestamp.from(now);
         UUID publicId = UUID.randomUUID();
+        long workspaceId = CurrentWorkspace.id();
         long jobId = tx.execute(s -> {
             Long id = jdbc.queryForObject("insert into validation_jobs (public_id, name, source, status, total, "
                             + "pending, duplicates, invalid, actor_public_id, actor_label, created_at, started_at, "
-                            + "updated_at) values (?,?,'PASTE','RUNNING',?,?,?,?,?,?,?,?,?) returning id", Long.class,
-                    publicId, name, p.emails().size(), p.emails().size(), p.duplicates(), p.invalid(),
-                    caller.userPublicId(), cut(caller.email(), 254), t, t, t);
+                            + "updated_at, workspace_id) values (?,?,'PASTE','RUNNING',?,?,?,?,?,?,?,?,?,?) returning id",
+                    Long.class, publicId, name, p.emails().size(), p.emails().size(), p.duplicates(), p.invalid(),
+                    caller.userPublicId(), cut(caller.email(), 254), t, t, t, workspaceId);
             saveServers(id, chosen);
             List<Object[]> rows = new ArrayList<>(p.emails().size());
             for (int i = 0; i < p.emails().size(); i++) {
@@ -224,12 +227,15 @@ public class BulkJobService {
         }
         Timestamp t = Timestamp.from(clock.instant());
         UUID publicId = UUID.randomUUID();
+        // The list was found in the current workspace (lists.find), so the job goes there too.
+        long workspaceId = l.workspaceId();
         long jobId = tx.execute(s -> {
             Long id = jdbc.queryForObject("insert into validation_jobs (public_id, name, source, status, total, "
                             + "pending, list_id, list_part, message, actor_public_id, actor_label, created_at, "
-                            + "started_at, updated_at) values (?,?,'LIST','PREPARING',0,0,?,?,?,?,?,?,?,?) returning id",
+                            + "started_at, updated_at, workspace_id) values (?,?,'LIST','PREPARING',0,0,?,?,?,?,?,?,?,?,?) "
+                            + "returning id",
                     Long.class, publicId, name, l.id(), part, "Copying the list's addresses.", caller.userPublicId(),
-                    cut(caller.email(), 254), t, t, t);
+                    cut(caller.email(), 254), t, t, t, workspaceId);
             saveServers(id, chosen);
             Integer members = part == null ? Integer.valueOf(l.records())
                     : jdbc.queryForObject("select records from list_parts where list_id = ? and part_no = ?",
@@ -376,8 +382,11 @@ public class BulkJobService {
         List<Skipped> skipped = new ArrayList<>();
         List<UUID> notFound = new ArrayList<>();
         List<Job> gone = new ArrayList<>();
+        long workspaceId = CurrentWorkspace.id();
         for (UUID id : distinct) {
-            List<Job> found = jdbc.query("select * from validation_jobs where public_id = ?", JOB, id);
+            // Jobs of other workspaces count as unknown here: a bulk delete never reaches past the current one.
+            List<Job> found = jdbc.query("select * from validation_jobs where public_id = ? and workspace_id = ?", JOB,
+                    id, workspaceId);
             if (found.isEmpty()) {
                 notFound.add(id);
                 continue;
@@ -420,11 +429,17 @@ public class BulkJobService {
 
     // ---- read --------------------------------------------------------------------
 
+    /**
+     * A job by its public id, for a request: it must be in the caller's current
+     * workspace (404 if in another one the caller may use, 403 if the caller may
+     * not use that workspace).
+     */
     Job find(UUID publicId) {
         List<Job> found = jdbc.query("select * from validation_jobs where public_id = ?", JOB, publicId);
         if (found.isEmpty()) {
             throw new NotFoundException("This validation job is not in MasterDB.");
         }
+        CurrentWorkspace.check(found.getFirst().workspaceId(), "This validation job is not in this workspace.");
         return found.getFirst();
     }
 
@@ -443,6 +458,8 @@ public class BulkJobService {
     public PageResponse<JobView> list(Status status, String q, Pageable pageable) {
         List<Object> args = new ArrayList<>();
         List<String> parts = new ArrayList<>();
+        parts.add("j.workspace_id = ?");
+        args.add(CurrentWorkspace.id());
         if (status != null) {
             parts.add("j.status = ?");
             args.add(status.name());
@@ -456,8 +473,8 @@ public class BulkJobService {
             args.add(like);
             args.add(like);
         }
-        String from = " from validation_jobs j left join lists l on l.id = j.list_id"
-                + (parts.isEmpty() ? "" : " where " + String.join(" and ", parts));
+        String from = " from validation_jobs j left join lists l on l.id = j.list_id where "
+                + String.join(" and ", parts);
         Long total = jdbc.queryForObject("select count(*)" + from, Long.class, args.toArray());
         args.add(pageable.getPageSize());
         args.add(pageable.getOffset());

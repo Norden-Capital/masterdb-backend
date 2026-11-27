@@ -135,11 +135,11 @@ Security, stateless, with our own session cookie.
 | Call | Open? | Answer |
 | --- | --- | --- |
 | `POST /api/v1/auth/login` `{email, password}` | yes | 200 `{"state":"TWO_FACTOR_REQUIRED"}` or `{"state":"TWO_FACTOR_SETUP_REQUIRED"}` + `Set-Cookie: md_preauth=...`. **Never a session by itself.** Failures: see below |
-| `POST /api/v1/auth/login/2fa` `{code}` | `md_preauth` | an authenticator code or a recovery code → 200 `{"state":"AUTHENTICATED","user":{publicId,email,fullName,isOwner}}` + `Set-Cookie: md_session=...` |
+| `POST /api/v1/auth/login/2fa` `{code}` | `md_preauth` | an authenticator code or a recovery code → 200 `{"state":"AUTHENTICATED","user":{publicId,email,fullName,isOwner,permissions,workspace,workspaces}}` + `Set-Cookie: md_session=...` |
 | `POST /api/v1/auth/2fa/setup` | `md_preauth` (setup step) | 200 `{secret, otpauthUri, issuer, account}`: the QR code's content (`otpauth://totp/MasterDB:<email>?...`). Again = a new secret |
 | `POST /api/v1/auth/2fa/setup/confirm` `{code}` | `md_preauth` (setup step) | the first code from the app → 200 `{"state":"AUTHENTICATED","user":{...},"recoveryCodes":[10 codes]}` + `md_session`. The codes are shown **this once** |
 | `POST /api/v1/auth/logout` | session | 204, the session is revoked and the cookie deleted (`Max-Age=0`) |
-| `GET /api/v1/auth/me` | session | 200 `{publicId,email,fullName,isOwner}` |
+| `GET /api/v1/auth/me` | session | 200 `{publicId,email,fullName,isOwner,permissions,workspace,workspaces}`: `workspace` = the one this sign-in works in (left out when none), `workspaces` = every one the user may use (see "Workspaces") |
 
 **Everything else needs a session (fail closed)**, except `GET /api/v1/status`,
 `/actuator/health`, the API docs paths (404 unless docs are on) and `/error`. So an
@@ -172,6 +172,16 @@ unknown routes answer 401 to signed-out callers.
 - **`ENCRYPTION_KEY` must never change** once 2FA is in use: every enrolled authenticator
   would stop working (then reset everyone's 2FA, M1.5).
 
+#### Roles: Owner and Admin (module 1)
+
+There are **two roles**. The **Owner** (`users.is_owner`, exactly one) can do everything,
+in every workspace. **Every other user is an Admin**: the Owner ticks, per Admin, which
+modules and actions it may use (the grid below) and which workspaces it may work in (see
+"Workspaces"). The old Viewer / Operator / Admin presets are gone; the editor keeps one
+shortcut, **Full access** (`FULL_ACCESS`), which ticks everything that can be granted (never
+the Owner-only activity log and backups). Who may edit an Admin's permissions is unchanged
+(`USERS:EDIT`); who may use which workspace is set by the Owner only.
+
 #### Permissions (M1.4)
 
 Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
@@ -198,8 +208,58 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
   answer is 403 `FORBIDDEN` (signed out stays 401). Changes apply on the next request.
 - `GET /api/v1/auth/me` returns `permissions` (effective, sorted) so the UI can hide what
   the user cannot do. `GET /api/v1/permissions/catalogue` lists modules, actions and the
-  presets **Viewer / Operator / Admin** (they only fill the editor; nothing links a user
+  one preset **Full access** (`FULL_ACCESS`: it only fills the editor; nothing links a user
   to a template).
+
+#### Workspaces (module 1)
+
+One workspace per business (`V24__workspaces.sql`): **Loans**, **Travel**, **Web services**
+to start with. The Owner can rename them and add more; a delete is refused (409
+`WORKSPACE_IN_USE`) while a workspace still holds lists, validation jobs or single checks,
+and the last workspace can't be deleted. Everything that existed before V24 moved into
+**Loans**, and every existing Admin was given Loans.
+
+| Per workspace (`workspace_id`) | Shared by all workspaces |
+| --- | --- |
+| lists and their parts, members, uploads and imports; validation jobs, their results and exports; single checks and their history; list status; the dashboard's list and validation numbers | users, sign-in, sessions, permissions; **contacts** (one person = one row, unique normalised email: a list in each workspace points to the same contact); servers, MTA, DNS, Namecheap accounts, pacing; the Owner-only activity log and backups |
+
+- **Who sees what.** The Owner sees every workspace (no rows needed). An Admin sees only
+  the workspaces in `user_workspaces`, set by the Owner on the user's page.
+- **How the API knows the workspace: on the session, not in a header.** The workspace a
+  sign-in works in is stored on its row (`user_sessions.workspace_id`). The browser sends
+  nothing extra: every request already looks its session up, and at that moment the API
+  re-reads the workspaces the user may use. If the session's workspace is not (or no
+  longer) one of them, the request has **no** workspace. Chosen this way so that a page
+  can't simply claim another workspace, and a workspace the Owner takes away is gone on the
+  very next request. One sign-in = one workspace: two browser tabs of the same sign-in
+  share it (switching in one switches both).
+- **The check.** Per-workspace controllers carry `@WorkspaceScoped`: without a usable
+  workspace the answer is 403 `WORKSPACE_REQUIRED` (choose one). Services then read and
+  write only the current workspace's rows (`workspace/CurrentWorkspace`). A list, job or
+  check asked for by its id from **another** workspace answers 403 `FORBIDDEN` when the
+  user may not use that workspace, and 404 when it may (it is just not the current one).
+  A bulk delete only ever reaches the current workspace. The "already in other lists"
+  number of an import counts only the same workspace's lists.
+- **After sign-in** the session starts in the workspace used last (`users.last_workspace_id`),
+  or the first one the user may use, or none. The website lets the user choose when there
+  are several (`workspace` from `/me` preselected) and skips the choice when there is one.
+- **Activity log:** every entry notes the workspace it happened in
+  (`workspace_public_id`, `workspace_name`; empty outside a workspace, e.g. sign-in).
+  Background work (imports, finished jobs) notes the workspace of its list or job.
+- **Later modules** (not built yet) follow the same rule: brands, segments and campaigns get
+  `workspace_id NOT NULL REFERENCES workspaces (id)`; unsubscribes are per workspace
+  `(workspace_id, contact_id)`; hard bounces and complaints are global blocks keyed on
+  `contact_id` alone, so they apply in every workspace.
+
+| Call | Who | What |
+| --- | --- | --- |
+| `GET /api/v1/workspaces` | signed in | the workspaces I may use, in order: `{publicId, name, current, lists, validationJobs, singleChecks}` |
+| `POST /api/v1/workspaces/current` `{workspaceId}` | signed in | switch this sign-in (remembered for the next sign-in); 403 if I may not use it. Logged `WORKSPACE_SWITCHED` |
+| `POST /api/v1/workspaces` `{name}` | Owner | add (1–80 characters, unique ignoring case) → 201. `WORKSPACE_CREATED` |
+| `PATCH /api/v1/workspaces/{id}` `{name}` | Owner | rename. `WORKSPACE_RENAMED` |
+| `DELETE /api/v1/workspaces/{id}` | Owner | 204; 409 `WORKSPACE_IN_USE` with data, 409 `CONFLICT` for the last one. `WORKSPACE_DELETED` |
+| `GET /api/v1/users/{id}/workspaces` | `USERS:VIEW` | `[{publicId, name}]` a user may use (all for the Owner) |
+| `PUT /api/v1/users/{id}/workspaces` `{workspaceIds:[...]}` | Owner | replace an Admin's workspaces (`[]` = none); 400 for the Owner. `USER_WORKSPACES_CHANGED` |
 
 #### DNS management
 
@@ -398,6 +458,9 @@ Activity: `MTA_SERVICE_ACTION` (service, action, ok), `MTA_QUEUE_FLUSHED`, `MTA_
 
 #### Validation
 
+Jobs, their results and exports, list status and single checks belong to the current
+**workspace** (see "Workspaces"); servers and pacing are shared.
+
 `validation/` (V17 on). Checks an address over SMTP **through a server**: MasterDB opens an SSH
 connection to the server and asks it (SSH "direct-tcpip", nothing runs on the server) to connect to
 the mail server's port 25, so the check leaves from the server's IP. The conversation uses the
@@ -478,7 +541,8 @@ real mail server.
 #### List management
 
 `lists/` (V19 on). A **list** is one uploaded file with the old app's fields: name, ESP, country,
-vertical, remove duplicates (yes/no) and split by N. Tables:
+vertical, remove duplicates (yes/no) and split by N. Each list belongs to one **workspace**
+(the one the user worked in when adding it; see "Workspaces"); contacts are shared. Tables:
 
 | Table | What |
 | --- | --- |
@@ -578,8 +642,13 @@ only numbers that exist today:
 
 ```json
 {"generatedAt":"…","users":{"total":5,"active":2,"invited":2,"disabled":1},
- "openSessions":2,"activity":{"last24Hours":7,"last7Days":8}}
+ "openSessions":2,"activity":{"last24Hours":7,"last7Days":8},
+ "workspace":{"publicId":"…","name":"Loans","lists":3,"listAddresses":12000,"validationJobs":4,
+              "runningJobs":1,"checkedLast7Days":5000,"singleChecksLast7Days":12}}
 ```
+
+Users, sessions and activity are shared numbers; `workspace` counts the **current
+workspace** only (left out when the sign-in has none).
 
 Open sessions use the same rule as sign-in (not revoked, before the absolute end, seen within the
 idle limit, account ACTIVE). **For the Owner only**, `lastBackup` `{at, ok, sizeBytes}` from the
@@ -712,7 +781,10 @@ Recorded: `LOGIN_SUCCEEDED`, `LOGIN_FAILED` (with a reason), `ACCOUNT_LOCKED`, `
 `USER_INVITED`, `INVITE_RESENT`, `INVITE_CANCELLED`, `INVITE_ACCEPTED`, `USER_DISABLED`,
 `USER_ENABLED`, `PERMISSIONS_CHANGED` (added / removed), `PASSWORD_CHANGED`,
 `PASSWORD_RESET_REQUESTED`, `PASSWORD_RESET`, `SESSION_REVOKED`, `SESSIONS_REVOKED`,
-`ACTIVITY_EXPORTED`.
+`ACTIVITY_EXPORTED`, `WORKSPACE_SWITCHED`, `WORKSPACE_CREATED`, `WORKSPACE_RENAMED`,
+`WORKSPACE_DELETED`, `USER_WORKSPACES_CHANGED` (and the DNS, server, validation and list
+actions of those modules). Each entry also has the **workspace** it happened in
+(`workspacePublicId`, `workspaceName`, from `V24`; empty outside a workspace).
 
 **Owner only** (Administration): everyone else gets 403, whatever their grants. What
 everyone does is still recorded. Backups add `BACKUP_REQUESTED`, `BACKUP_RESTORE_REFUSED` and
@@ -720,8 +792,8 @@ everyone does is still recorded. Backups add `BACKUP_REQUESTED`, `BACKUP_RESTORE
 
 | Call | Who |
 | --- | --- |
-| `GET /api/v1/activity?action=&user=&q=&from=&to=&page=&size=&sort=occurredAt,asc` | Owner |
-| `GET /api/v1/activity/export?...same filters` → `text/csv` (UTF-8 BOM, at most 100,000 rows, cells starting with `= + - @` are prefixed with `'`) | Owner; the export is itself logged |
+| `GET /api/v1/activity?action=&user=&q=&from=&to=&workspace=&page=&size=&sort=occurredAt,asc` | Owner (`workspace` = a workspace's public id) |
+| `GET /api/v1/activity/export?...same filters` → `text/csv` (UTF-8 BOM, at most 100,000 rows, cells starting with `= + - @` are prefixed with `'`; last columns `workspace`, `workspace_id`) | Owner; the export is itself logged |
 
 Retention: entries older than `app.activity.retention` (365 days) are deleted daily at
 03:40 UTC (`ActivityQuery.prune`).

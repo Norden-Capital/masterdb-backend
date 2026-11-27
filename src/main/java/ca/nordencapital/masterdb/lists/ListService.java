@@ -10,6 +10,7 @@ import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.error.ConflictException;
 import ca.nordencapital.masterdb.web.error.NotFoundException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
@@ -108,14 +109,21 @@ public class ListService {
 
     // ---- read --------------------------------------------------------------------
 
+    /**
+     * A list by its public id, for a request: it must be in the caller's current
+     * workspace (404 if it is in another one the caller may use, 403 if the
+     * caller may not use that workspace at all).
+     */
     public ListRow find(UUID publicId) {
         List<ListRow> found = jdbc.query("select * from lists where public_id = ?", ListRow.MAPPER, publicId);
         if (found.isEmpty()) {
             throw new NotFoundException("This list is not in MasterDB.");
         }
+        CurrentWorkspace.check(found.getFirst().workspaceId(), "This list is not in this workspace.");
         return found.getFirst();
     }
 
+    /** By internal id, any workspace: background work only. */
     public ListRow findById(long id) {
         List<ListRow> found = jdbc.query("select * from lists where id = ?", ListRow.MAPPER, id);
         if (found.isEmpty()) {
@@ -145,6 +153,8 @@ public class ListService {
 
     private static String where(Filter f, List<Object> args) {
         List<String> parts = new ArrayList<>();
+        parts.add("l.workspace_id = ?");
+        args.add(CurrentWorkspace.id());
         if (f.q() != null && !f.q().isBlank()) {
             parts.add("lower(l.name) like ? escape '\\'");
             args.add(like(f.q()));
@@ -164,16 +174,17 @@ public class ListService {
             parts.add("l.status = ?");
             args.add(f.status().name());
         }
-        return parts.isEmpty() ? "" : " where " + String.join(" and ", parts);
+        return " where " + String.join(" and ", parts);
     }
 
+    /** The values used by the current workspace's lists. */
     public Facets facets() {
         return new Facets(distinct("esp"), distinct("country"), distinct("vertical"));
     }
 
     private List<String> distinct(String column) {
-        return jdbc.queryForList("select distinct " + column + " from lists where " + column + " <> '' order by "
-                + column + " limit 500", String.class);
+        return jdbc.queryForList("select distinct " + column + " from lists where workspace_id = ? and " + column
+                + " <> '' order by " + column + " limit 500", String.class, CurrentWorkspace.id());
     }
 
     public Detail detail(UUID publicId) {

@@ -42,15 +42,20 @@ public class ActivityQuery {
 
     public record Entry(long id, Instant occurredAt, String action, UUID actorPublicId, String actorLabel,
             UUID targetPublicId, String targetLabel, String ip, String userAgent, String requestId,
-            JsonNode details) {
+            JsonNode details, UUID workspacePublicId, String workspaceName) {
     }
 
     /**
      * @param actions empty = all
      * @param user    entries where this person is the actor or the target
      * @param q       free text in the actor and target labels
+     * @param workspace entries made while working in this workspace (null = all)
      */
-    public record Filter(List<ActivityAction> actions, UUID user, String q, Instant from, Instant to) {
+    public record Filter(List<ActivityAction> actions, UUID user, String q, Instant from, Instant to,
+            UUID workspace) {
+        public Filter(List<ActivityAction> actions, UUID user, String q, Instant from, Instant to) {
+            this(actions, user, q, from, to, null);
+        }
     }
 
     public record Page(List<Entry> items, long total) {
@@ -113,6 +118,10 @@ public class ActivityQuery {
             args.add(like);
             args.add(like);
         }
+        if (f.workspace() != null) {
+            parts.add("workspace_public_id = ?");
+            args.add(f.workspace());
+        }
         if (f.from() != null) {
             parts.add("occurred_at >= ?");
             args.add(Timestamp.from(f.from()));
@@ -135,5 +144,7 @@ public class ActivityQuery {
             rs.getString("ip"),
             rs.getString("user_agent"),
             rs.getString("request_id"),
-            JSON.readTree(rs.getString("details")));
+            JSON.readTree(rs.getString("details")),
+            rs.getObject("workspace_public_id", UUID.class),
+            rs.getString("workspace_name"));
 }

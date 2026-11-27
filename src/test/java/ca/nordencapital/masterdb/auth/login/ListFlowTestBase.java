@@ -70,10 +70,10 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         int parts = emails.length == 0 ? 0 : (emails.length + size - 1) / size;
         Long id = jdbc.queryForObject("insert into lists (public_id, name, esp, country, vertical, remove_duplicates, "
                 + "split_size, source, source_name, status, records, parts, total_lines, columns, email_column, "
-                + "has_header, delimiter, imported_at, created_at, updated_at) values (?,?,?,?,'',false,?,'FILE',?,"
-                + "'READY',?,?,?,?::jsonb,0,?,',',?,?,?) returning id", Long.class, publicId, name, esp, country, split,
-                name + ".csv", emails.length, parts, emails.length, columns == null ? null : json(columns),
-                columns != null, now, now, now);
+                + "has_header, delimiter, imported_at, created_at, updated_at, workspace_id) values (?,?,?,?,'',false,?,"
+                + "'FILE',?,'READY',?,?,?,?::jsonb,0,?,',',?,?,?," + LOANS + ") returning id", Long.class, publicId,
+                name, esp, country, split, name + ".csv", emails.length, parts, emails.length,
+                columns == null ? null : json(columns), columns != null, now, now, now);
         for (int i = 0; i < emails.length; i++) {
             String norm = emails[i].toLowerCase();
             jdbc.update("insert into contacts (email, domain) values (?, ?) on conflict do nothing", norm,

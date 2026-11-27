@@ -9,6 +9,7 @@ import ca.nordencapital.masterdb.lists.ListService.ListView;
 import ca.nordencapital.masterdb.lists.imports.ListUploadService.CreateRequest;
 import ca.nordencapital.masterdb.lists.imports.ListUploadService.Preview;
 import ca.nordencapital.masterdb.lists.imports.ListUploadService.UploadState;
+import ca.nordencapital.masterdb.workspace.WorkspaceScoped;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -32,6 +33,7 @@ import java.util.UUID;
 /** Add list: the details, the file in chunks (or a Drive link), the column choice, the import. */
 @Tag(name = "Lists")
 @RestController
+@WorkspaceScoped
 @RequestMapping("/api/v1/lists")
 public class ListUploadController {
 

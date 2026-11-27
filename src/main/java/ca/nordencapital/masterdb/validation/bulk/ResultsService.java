@@ -3,6 +3,7 @@ package ca.nordencapital.masterdb.validation.bulk;
 import ca.nordencapital.masterdb.lists.ListRow;
 import ca.nordencapital.masterdb.validation.Category;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.springframework.data.domain.Pageable;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -132,10 +133,15 @@ public class ResultsService {
 
     // ---- list status (every job) -----------------------------------------------------
 
-    /** The latest result of each address, over every job (case of the address ignored). */
+    /**
+     * The latest result of each address, over every job of the current
+     * workspace (case of the address ignored). Its one parameter is the
+     * workspace id, always the first argument.
+     */
     private static final String LATEST = "with latest as (select distinct on (lower(e.email)) e.*, j.name as job_name, "
             + "j.public_id as job_public_id from validation_job_emails e join validation_jobs j on j.id = e.job_id "
-            + "where e.category is not null order by lower(e.email), e.checked_at desc, e.id desc) ";
+            + "where j.workspace_id = ? and e.category is not null order by lower(e.email), e.checked_at desc, e.id "
+            + "desc) ";
 
     public record Status(int addresses, int jobs, Map<Category, Integer> categories) {
     }
@@ -146,16 +152,19 @@ public class ResultsService {
             counts.put(c, 0);
         }
         int[] total = {0};
+        long workspaceId = CurrentWorkspace.id();
         jdbc.query(LATEST + "select category, count(*) from latest group by category", rs -> {
             counts.put(Category.valueOf(rs.getString(1)), rs.getInt(2));
             total[0] += rs.getInt(2);
-        });
-        Integer jobCount = jdbc.queryForObject("select count(*) from validation_jobs", Integer.class);
+        }, workspaceId);
+        Integer jobCount = jdbc.queryForObject("select count(*) from validation_jobs where workspace_id = ?",
+                Integer.class, workspaceId);
         return new Status(total[0], jobCount == null ? 0 : jobCount, counts);
     }
 
     public PageResponse<EmailResult> latest(Category category, String q, Pageable pageable) {
         List<Object> args = new ArrayList<>();
+        args.add(CurrentWorkspace.id());
         StringBuilder where = new StringBuilder(" where true");
         if (category != null) {
             where.append(" and category = ?");

@@ -429,7 +429,8 @@ public class BulkRunner implements DisposableBean {
     private boolean finishIfDone(long jobId) {
         return Boolean.TRUE.equals(tx.execute(s -> {
             List<Map<String, Object>> j = jdbc.queryForList("select public_id, name, status, pending, total, valid, "
-                    + "bounce, soft_bounce, reject, catch_all, unknown, list_id from validation_jobs where id = ? for update",
+                    + "bounce, soft_bounce, reject, catch_all, unknown, list_id, workspace_id from validation_jobs where id = ? "
+                    + "for update",
                     jobId);
             if (j.isEmpty()) {
                 return true;
@@ -450,8 +451,8 @@ public class BulkRunner implements DisposableBean {
             for (Category c : Category.values()) {
                 d.put(c.name().toLowerCase(), job.get(BulkJobService.column(c)));
             }
-            activity.record(ActivityAction.VALIDATION_JOB_FINISHED, Party.label("MasterDB"),
-                    Party.label(String.valueOf(job.get("name"))), d);
+            activity.recordIn(((Number) job.get("workspace_id")).longValue(), ActivityAction.VALIDATION_JOB_FINISHED,
+                    Party.label("MasterDB"), Party.label(String.valueOf(job.get("name"))), d);
             if (job.get("list_id") != null) {
                 summaries.refreshLater(((Number) job.get("list_id")).longValue());
             }

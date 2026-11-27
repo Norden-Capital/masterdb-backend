@@ -63,8 +63,12 @@ public class UserSession {
     @Column(name = "user_agent", length = 255, updatable = false)
     private String userAgent;
 
+    /** The workspace this sign-in works in (V24); null = none chosen or none allowed. Switched with JDBC. */
+    @Column(name = "workspace_id")
+    private Long workspaceId;
+
     static UserSession start(User user, String tokenHash, Instant now, Duration lifetime, String ip,
-            String userAgent) {
+            String userAgent, Long workspaceId) {
         UserSession session = new UserSession();
         session.publicId = UUID.randomUUID();
         session.user = Objects.requireNonNull(user, "user");
@@ -74,6 +78,7 @@ public class UserSession {
         session.expiresAt = now.plus(lifetime);
         session.ip = ip;
         session.userAgent = userAgent;
+        session.workspaceId = workspaceId;
         return session;
     }
 

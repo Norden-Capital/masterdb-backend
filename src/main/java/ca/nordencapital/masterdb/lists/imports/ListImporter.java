@@ -203,8 +203,8 @@ public class ListImporter implements DisposableBean {
             jdbc.update("update lists set status = 'FAILED', message = ?, import_phase = null, records = 0, parts = 0, "
                     + "updated_at = ? where id = ?", cut(message, 1000), Timestamp.from(clock.instant()), id);
             if (!found.isEmpty()) {
-                activity.record(ActivityAction.LIST_IMPORT_FAILED, Party.label("MasterDB"),
-                        Party.label(found.getFirst().name()), Map.of("list", found.getFirst().publicId().toString(),
+                activity.recordIn(found.getFirst().workspaceId(), ActivityAction.LIST_IMPORT_FAILED,
+                        Party.label("MasterDB"), Party.label(found.getFirst().name()), Map.of("list", found.getFirst().publicId().toString(),
                                 "reason", cut(message, 300)));
             }
         });
@@ -278,9 +278,10 @@ public class ListImporter implements DisposableBean {
                     Long.class, id);
             duplicates = valid - (distinct == null ? 0 : distinct);
         }
+        // Only the lists of the same workspace: another business's lists are none of this one's business.
         Long others = jdbc.queryForObject("select count(distinct m.contact_id) from list_members m where m.list_id = ? "
-                + "and exists (select 1 from list_members o where o.contact_id = m.contact_id and o.list_id <> ?)",
-                Long.class, id, id);
+                + "and exists (select 1 from list_members o join lists ol on ol.id = o.list_id where o.contact_id = "
+                + "m.contact_id and o.list_id <> ? and ol.workspace_id = ?)", Long.class, id, id, l.workspaceId());
         long inOtherLists = others == null ? 0 : others;
         int finalMembers = members;
         Report report = new Report(totalLines, invalid, valid, duplicates, members, 0, inOtherLists);
@@ -309,7 +310,7 @@ public class ListImporter implements DisposableBean {
             d.put("duplicatesRemoved", l.removeDuplicates());
             d.put("inOtherLists", inOtherLists);
             d.put("parts", p);
-            activity.record(empty ? ActivityAction.LIST_IMPORT_FAILED : ActivityAction.LIST_IMPORTED,
+            activity.recordIn(l.workspaceId(), empty ? ActivityAction.LIST_IMPORT_FAILED : ActivityAction.LIST_IMPORTED,
                     Party.label("MasterDB"), Party.label(l.name()), d);
             return p;
         });

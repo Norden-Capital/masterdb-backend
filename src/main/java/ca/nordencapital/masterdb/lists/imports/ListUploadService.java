@@ -14,6 +14,7 @@ import ca.nordencapital.masterdb.lists.imports.ColumnGuess.Guess;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.error.ConflictException;
 import ca.nordencapital.masterdb.web.error.ErrorCode;
+import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -143,6 +144,7 @@ public class ListUploadService implements ListHooks {
             link = DriveLink.parse(req.driveUrl());
             sourceName = req.driveUrl().trim();
         }
+        long workspaceId = CurrentWorkspace.id();
         UUID publicId = UUID.randomUUID();
         files.create(publicId, size == null ? 0 : size);
         Timestamp now = Timestamp.from(clock.instant());
@@ -153,9 +155,11 @@ public class ListUploadService implements ListHooks {
             id = tx.execute(s -> {
                 Long newId = jdbc.queryForObject("insert into lists (public_id, name, esp, country, vertical, "
                         + "remove_duplicates, split_size, source, source_name, status, file_size, actor_public_id, "
-                        + "actor_label, created_at, updated_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id",
+                        + "actor_label, created_at, updated_at, workspace_id) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        + "returning id",
                         Long.class, publicId, name, esp, country, vertical, dedupe, split, source.name(), sourceName,
-                        status.name(), sizeFinal, caller.userPublicId(), cut(caller.email(), 254), now, now);
+                        status.name(), sizeFinal, caller.userPublicId(), cut(caller.email(), 254), now, now,
+                        workspaceId);
                 Map<String, Object> d = new LinkedHashMap<>();
                 d.put("list", publicId.toString());
                 d.put("source", source.name());

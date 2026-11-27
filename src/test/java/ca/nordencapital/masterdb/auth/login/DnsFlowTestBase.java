@@ -42,6 +42,8 @@ abstract class DnsFlowTestBase {
     static final String OWNER = "owner@example.com";
     static final String MEMBER = "jane@example.com";
     static final String KEY = "FAKEKEYtest0000fake1111nope2222";
+    /** SQL for the id of the Loans workspace, where all the seeded test data goes. */
+    static final String LOANS = "(select id from workspaces where name = 'Loans')";
 
     private static String hash;
 
@@ -115,6 +117,9 @@ abstract class DnsFlowTestBase {
     String member(String... perms) throws Exception {
         Long id = users.findByEmail(MEMBER).orElseThrow().getId();
         permissions.replace(id, Arrays.stream(perms).map(Permission::parse).collect(Collectors.toSet()), null);
+        // An Admin works in the workspaces the Owner gave it: the test data is in Loans.
+        jdbc.update("insert into user_workspaces (user_id, workspace_id) select ?, " + LOANS
+                + " on conflict do nothing", id);
         return fixture.signIn(MEMBER, PASSWORD);
     }
 

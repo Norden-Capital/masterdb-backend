@@ -19,13 +19,15 @@ class ValidationJobsAdminFlowTest extends ValidationFlowTestBase {
     /** A job row as the runner leaves it (no worker is started); returns its public id. */
     String job(String name, String status, Long listId) {
         return jdbc.queryForObject("insert into validation_jobs (name, source, status, total, pending, valid, list_id, "
-                + "created_at, started_at, updated_at) values (?, ?, ?, 1, 0, 1, ?, now(), now(), now()) "
+                + "created_at, started_at, updated_at, workspace_id) values (?, ?, ?, 1, 0, 1, ?, now(), now(), now(), "
+                + LOANS + ") "
                 + "returning public_id::text", String.class, name, listId == null ? "PASTE" : "LIST", status, listId);
     }
 
     long list(String name) {
         return jdbc.queryForObject("insert into lists (name, remove_duplicates, source, source_name, status, "
-                + "created_at, updated_at) values (?, true, 'FILE', 'leads.csv', 'READY', now(), now()) returning id",
+                + "created_at, updated_at, workspace_id) values (?, true, 'FILE', 'leads.csv', 'READY', now(), now(), "
+                + LOANS + ") returning id",
                 Long.class, name);
     }
 

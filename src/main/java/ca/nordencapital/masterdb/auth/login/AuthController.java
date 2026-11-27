@@ -187,8 +187,16 @@ public class AuthController {
      * What the frontend needs about the signed-in user. {@code permissions} are
      * the effective ones ({@code MODULE:ACTION}; every one for the Owner), so the
      * UI can hide what the user cannot do. The API checks again regardless.
+     *
+     * <p>{@code workspace}: the workspace this sign-in works in (left out = none:
+     * choose one, or none given yet); {@code workspaces}: every one the user may
+     * use. After sign-in the website lets the user choose when there are
+     * several, with {@code workspace} (the one used last) preselected.
      */
     public record UserSummary(UUID publicId, String email, String fullName, boolean isOwner,
-            List<String> permissions) {
+            List<String> permissions, WorkspaceItem workspace, List<WorkspaceItem> workspaces) {
+    }
+
+    public record WorkspaceItem(UUID publicId, String name) {
     }
 }

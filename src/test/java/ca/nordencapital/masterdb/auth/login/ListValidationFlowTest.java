@@ -40,8 +40,9 @@ class ListValidationFlowTest extends ValidationFlowTestBase {
                 + part) + ",\"serverIds\":[\"" + server + "\"]}");
     }
 
+    /** Polls until the text shows (30 s: copying the 60,000-address list takes ~10 s on a busy PC). */
     String waitFor(String path, String text) throws Exception {
-        Instant end = Instant.now().plus(Duration.ofSeconds(10));
+        Instant end = Instant.now().plus(Duration.ofSeconds(30));
         String body = get(path).body();
         while (!body.contains(text) && Instant.now().isBefore(end)) {
             Thread.sleep(50);

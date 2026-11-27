@@ -9,6 +9,7 @@ import ca.nordencapital.masterdb.validation.bulk.BulkJobService.JobView;
 import ca.nordencapital.masterdb.validation.bulk.BulkJobService.Status;
 import ca.nordencapital.masterdb.web.paging.PageParams;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.workspace.WorkspaceScoped;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.constraints.Size;
@@ -33,6 +34,7 @@ import java.util.UUID;
 /** Bulk validation jobs: start, watch, stop, resume, retry unknown, delete. */
 @Tag(name = "Validation")
 @RestController
+@WorkspaceScoped
 @RequestMapping("/api/v1/validation/jobs")
 public class BulkJobController {
 
