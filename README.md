@@ -253,11 +253,11 @@ and the last workspace can't be deleted. Everything that existed before V24 move
 
 | Call | Who | What |
 | --- | --- | --- |
-| `GET /api/v1/workspaces` | signed in | the workspaces I may use, in order: `{publicId, name, current, lists, validationJobs, singleChecks}` |
+| `GET /api/v1/workspaces` | signed in | the workspaces I may use, in order: `{publicId, name, current, lists, validationJobs, singleChecks, brands}` |
 | `POST /api/v1/workspaces/current` `{workspaceId}` | signed in | switch this sign-in (remembered for the next sign-in); 403 if I may not use it. Logged `WORKSPACE_SWITCHED` |
 | `POST /api/v1/workspaces` `{name}` | Owner | add (1–80 characters, unique ignoring case) → 201. `WORKSPACE_CREATED` |
 | `PATCH /api/v1/workspaces/{id}` `{name}` | Owner | rename. `WORKSPACE_RENAMED` |
-| `DELETE /api/v1/workspaces/{id}` | Owner | 204; 409 `WORKSPACE_IN_USE` with data, 409 `CONFLICT` for the last one. `WORKSPACE_DELETED` |
+| `DELETE /api/v1/workspaces/{id}` | Owner | 204; 409 `WORKSPACE_IN_USE` with data (lists, jobs, checks or brands), 409 `CONFLICT` for the last one. `WORKSPACE_DELETED` |
 | `GET /api/v1/users/{id}/workspaces` | `USERS:VIEW` | `[{publicId, name}]` a user may use (all for the Owner) |
 | `PUT /api/v1/users/{id}/workspaces` `{workspaceIds:[...]}` | Owner | replace an Admin's workspaces (`[]` = none); 400 for the Owner. `USER_WORKSPACES_CHANGED` |
 
@@ -560,6 +560,7 @@ with a big OFFSET), `(list_id, part_no, seq)`, `(contact_id, list_id)`; `contact
 | `GET /api/v1/lists` (`q` name, `esp`, `country`, `vertical`, `source`, `status`; sort name, records, esp, country, vertical, parts, createdAt, status, source) / `GET …/facets` | LISTS:VIEW |
 | `GET /api/v1/lists/{id}` → `{list, parts}` (report, progress, mapping, validation) / `GET …/{id}/emails?part=&q=` | LISTS:VIEW |
 | `PUT /api/v1/lists/{id}` `{name, esp, country, vertical}` (remove duplicates and split are fixed at import) | LISTS:EDIT |
+| `PUT /api/v1/lists/{id}/brand` `{brandId}`: the brand its contacts belong to (see "Contacts"); a READY list's contacts are linked at once, otherwise at import; 409 while importing. `LIST_BRAND_SET` | LISTS:EDIT |
 | `DELETE /api/v1/lists/{id}` (409 while a validation job runs on it) | LISTS:DELETE |
 | `GET /api/v1/lists/{id}/export?part=` → CSV with the file's own columns (UTF-8 BOM, `= + - @` defused), streamed | LISTS:EXPORT |
 
@@ -594,7 +595,9 @@ website's proxy runs on Vercel, which caps a request body at about 4.5 MB.
 **Import report** (on the list): `totalLines` (non-blank lines, header not counted), `imported`,
 `invalid` (no valid address in the column), `duplicates` (repeats inside the file; removed or kept
 as `duplicatesRemoved` says), `inOtherLists` (addresses of this list already in another list,
-counted, never removed).
+counted, never removed), `erased` (addresses skipped because they were erased: they never come
+back). A list can carry a **brand** (`brandId` in `POST /api/v1/lists`, or set later): its
+imported contacts are linked to that brand, the list being their first source (see "Contacts").
 
 **Google Drive** (`DriveLink`, `DriveDownloader`): the link must be https on drive.google.com or
 docs.google.com (a file, `open?id=`, a Google Sheet → CSV export, a Google Doc → text export;
@@ -634,6 +637,82 @@ background: the newest answer per address over every job of the list (`validatio
 Pasting stays for quick tests (at most 50,000). Each job address keeps its list member
 (`member_id`), so exports can give back the list's own columns; a page of a job's addresses with
 no filter is read by number (fast on a million).
+
+#### Brands (module 2)
+
+`brands/` (V25). Each workspace (business) has its brands; a brand belongs to exactly one
+workspace and never moves. Stored: `name` (once per workspace, case ignored), `domain` and
+`sendingDomain` (optional, lowercase, each used by **one brand at most across every workspace**),
+`timeZone` (IANA, default America/Toronto) and `language` (`en`/`fr`). Brands are **archived,
+never deleted** (contacts, lists and later consent/unsubscribes point at them): an archived brand
+keeps its links but can't be picked for a new list or contact (409 `BRAND_ARCHIVED`). A workspace
+with brands can't be deleted. New permission module **BRANDS** (VIEW, CREATE, EDIT), granted by
+the Owner per Admin like the others; nobody gets it by default.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/brands?archived=` → `[{publicId, name, domain, sendingDomain, timeZone, language, archived, archivedAt, contacts, lists, createdAt}]` (active first; archived only with `archived=true`) / `GET …/{id}` | BRANDS:VIEW |
+| `GET /api/v1/brands/options` → `[{publicId, name, archived}]` for the brand pickers | any user in the workspace |
+| `POST /api/v1/brands` `{name, domain?, sendingDomain?, timeZone?, language?}` → 201 | BRANDS:CREATE |
+| `PUT /api/v1/brands/{id}` (the whole brand; blank domain clears it) / `POST …/{id}/archive` / `POST …/{id}/restore` | BRANDS:EDIT |
+
+Activity: `BRAND_CREATED`, `BRAND_UPDATED` (before → after), `BRAND_ARCHIVED`, `BRAND_RESTORED`.
+
+#### Contacts (module 3)
+
+`contacts/` (V26). **One shared record per address** across every workspace (`contacts`, since
+V19: trimmed, lowercased; now also `publicId`, `firstName`, `lastName`, `phone`). Per brand,
+`contact_brands` says which brands a contact belongs to and its **first source** for that brand
+(`LIST_IMPORT` + the list's name and id, or `MANUAL` "Added by hand", and when): written once,
+never overwritten. The **Contacts page of a workspace shows only contacts linked to one of its
+brands**; a contact of another business is 404 there.
+
+**Timeline** (`contact_events`, newest first): `CREATED`, `ADDED_TO_LIST`, `BRAND_LINKED`,
+`EDITED`, `MERGED`, `VALIDATED`. Entries about the shared record (created, edited, merged) have no
+workspace and show everywhere (`shared: true`); the others show only in their workspace (so one
+business never sees another's lists or brands).
+
+**What writes it:**
+- **List imports** (`ContactLinker`, set-based inside each 50,000-row chunk): new addresses become
+  contacts (+ `CREATED`), every imported contact gets `ADDED_TO_LIST` once per list, and when the
+  list has a brand the contacts not yet linked to it are linked (+ `BRAND_LINKED`, first source =
+  this list). A list without a brand links nobody until a brand is set on it.
+- **Validation:** when a job completes, each checked address that is a contact gets `VALIDATED`
+  with its category in the job's workspace (background; a retried job replaces its entries).
+  The contact page shows the latest one.
+- **Contacts page:** add by hand (an existing address is reused, only its **empty fields are
+  filled**), edit name/phone, link to another brand, merge, erase.
+
+**Merge** (`POST …/{id}/merge {contactId}`): the other contact is folded into this one: brand
+links (when both have the same brand, the **earlier first source wins**), list rows and the whole
+timeline move, empty fields are filled, the other record is deleted; a `MERGED` entry and
+`CONTACTS_MERGED` in the activity log. A merged-away address imported again later becomes a new
+contact (no alias table yet).
+
+**Erase** (Owner only, right to be forgotten, `POST …/{id}/erase {email}` repeating the address):
+the record, its brand links and timeline and its list rows go (lists' and parts' counts follow);
+validation results and single checks keep their counts but the address becomes
+`erased-<id>@erased.invalid` and the server replies/transcripts are cleared; activity-log entries
+about the contact (and contacts merged into it) lose the address (`Erased contact`). Only the
+**SHA-256 of the lowercased address** is kept (`erased_emails`), so it is skipped by every later
+import (`erased` in the import report) and refused by hand (409 `CONTACT_ERASED`). Logged
+`CONTACT_ERASED` with the first 12 characters of the hash, never the address.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/contacts` (`q` address or name, `brand`, `source` LIST_IMPORT\|MANUAL, `domain`; sort email, domain, name, createdAt, firstSeenAt) → `{publicId, email, domain, firstName, lastName, brands:[{publicId,name}], firstSeenAt, createdAt}` | CONTACTS:VIEW |
+| `GET /api/v1/contacts/{id}` → with `brands` (+ first source), `lists` here, latest `validation` here / `GET …/{id}/timeline` (paged) | CONTACTS:VIEW |
+| `POST /api/v1/contacts` `{email, brandId, firstName?, lastName?, phone?}` → 201 `{created:true, contact}`, or 200 `{created:false, …}` for an existing address | CONTACTS:CREATE |
+| `PUT /api/v1/contacts/{id}` `{firstName, lastName, phone}` / `POST …/{id}/brands` `{brandId}` | CONTACTS:EDIT |
+| `POST /api/v1/contacts/{id}/merge` `{contactId}` | CONTACTS:DELETE |
+| `POST /api/v1/contacts/{id}/erase` `{email}` → 204 | Owner |
+
+Activity: `CONTACT_CREATED`, `CONTACT_UPDATED` (field names only, never values),
+`CONTACT_BRAND_LINKED`, `CONTACTS_MERGED`, `CONTACT_ERASED`.
+
+**Hooks for later modules:** consent/opt-in, unsubscribes (per workspace/brand) and global blocks
+key on `contacts.id` (+ `brand_id`); each adds its event types to `chk_contact_events_type` and
+`ContactEventType`.
 
 #### Dashboard (M2.4)
 

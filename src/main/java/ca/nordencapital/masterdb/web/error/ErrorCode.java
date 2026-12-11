@@ -70,6 +70,10 @@ public enum ErrorCode {
     WORKSPACE_REQUIRED,
     /** Workspaces: a workspace can't be deleted while it holds lists, validation jobs or checks. */
     WORKSPACE_IN_USE,
+    /** Contacts: this address was erased (right to be forgotten) and can never be added again. */
+    CONTACT_ERASED,
+    /** Brands: an archived brand can't be used for new lists or contacts. */
+    BRAND_ARCHIVED,
     METHOD_NOT_ALLOWED,
     NOT_ACCEPTABLE,
     CONFLICT,

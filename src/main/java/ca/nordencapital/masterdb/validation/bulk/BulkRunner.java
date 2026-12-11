@@ -3,6 +3,7 @@ package ca.nordencapital.masterdb.validation.bulk;
 import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
+import ca.nordencapital.masterdb.contacts.ContactLinker;
 import ca.nordencapital.masterdb.servers.ServerService.Server;
 import ca.nordencapital.masterdb.servers.ServerSsh;
 import ca.nordencapital.masterdb.servers.ssh.SshRunner.Tunnel;
@@ -77,11 +78,13 @@ public class BulkRunner implements DisposableBean {
     /** Members copied per statement while a job on a list is prepared. */
     static final int PREPARE_CHUNK = 50_000;
     private final ListValidation summaries;
+    private final ContactLinker contacts;
 
     public BulkRunner(JdbcTemplate jdbc, ValidationServers servers, ServerSsh ssh, SmtpProber prober, Pacing pacing,
             ActivityLog activity, Clock clock, PlatformTransactionManager transactions, ListValidation summaries,
-            @Value("${app.validation.worker-idle:3s}") Duration idle) {
+            @Value("${app.validation.worker-idle:3s}") Duration idle, ContactLinker contacts) {
         this.summaries = summaries;
+        this.contacts = contacts;
         this.jdbc = jdbc;
         this.servers = servers;
         this.ssh = ssh;
@@ -456,6 +459,7 @@ public class BulkRunner implements DisposableBean {
             if (job.get("list_id") != null) {
                 summaries.refreshLater(((Number) job.get("list_id")).longValue());
             }
+            contacts.validatedLater(jobId);
             log.info("validation job {} completed", jobId);
             return true;
         }));

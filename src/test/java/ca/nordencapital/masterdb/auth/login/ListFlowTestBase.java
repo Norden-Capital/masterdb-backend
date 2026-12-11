@@ -52,6 +52,8 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         jdbc.update("delete from list_import_rows");
         jdbc.update("delete from lists");
         jdbc.update("delete from contacts");
+        jdbc.update("delete from erased_emails");
+        jdbc.update("delete from brands");
     }
 
     /**

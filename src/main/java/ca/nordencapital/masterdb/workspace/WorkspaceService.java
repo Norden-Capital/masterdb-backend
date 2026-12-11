@@ -50,7 +50,7 @@ public class WorkspaceService {
 
     /** A workspace as the API shows it. Counts tell the Owner whether it can be deleted. */
     public record WorkspaceView(UUID publicId, String name, boolean current, long lists, long validationJobs,
-            long singleChecks) {
+            long singleChecks, long brands) {
     }
 
     private static final RowMapper<WorkspaceRef> REF = (rs, n) -> new WorkspaceRef(rs.getLong("id"),
@@ -146,12 +146,12 @@ public class WorkspaceService {
         return view(find(publicId), caller.workspace() == null ? null : caller.workspace().id());
     }
 
-    /** Refused while the workspace holds data (lists, jobs, checks), and for the last workspace. */
+    /** Refused while the workspace holds data (lists, jobs, checks, brands), and for the last workspace. */
     @Transactional
     public void delete(AuthPrincipal caller, UUID publicId) {
         WorkspaceRef w = find(publicId);
         WorkspaceView v = view(w, null);
-        if (v.lists() + v.validationJobs() + v.singleChecks() > 0) {
+        if (v.lists() + v.validationJobs() + v.singleChecks() + v.brands() > 0) {
             throw new InUseException(w.name(), v);
         }
         Integer total = jdbc.queryForObject("select count(*) from workspaces", Integer.class);
@@ -168,7 +168,7 @@ public class WorkspaceService {
         InUseException(String name, WorkspaceView v) {
             super(HttpStatus.CONFLICT, ErrorCode.WORKSPACE_IN_USE, "\"" + name + "\" still has " + v.lists()
                     + " lists, " + v.validationJobs() + " validation jobs and " + v.singleChecks()
-                    + " single checks. Delete them first.", null);
+                    + " single checks and " + v.brands() + " brands. Only an empty workspace can be deleted.", null);
         }
     }
 
@@ -226,9 +226,10 @@ public class WorkspaceService {
     private WorkspaceView view(WorkspaceRef w, Long current) {
         return jdbc.queryForObject("select (select count(*) from lists where workspace_id = ?), "
                         + "(select count(*) from validation_jobs where workspace_id = ?), "
-                        + "(select count(*) from validation_checks where workspace_id = ?)",
+                        + "(select count(*) from validation_checks where workspace_id = ?), "
+                        + "(select count(*) from brands where workspace_id = ?)",
                 (rs, n) -> new WorkspaceView(w.publicId(), w.name(), current != null && current == w.id(),
-                        rs.getLong(1), rs.getLong(2), rs.getLong(3)), w.id(), w.id(), w.id());
+                        rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)), w.id(), w.id(), w.id(), w.id());
     }
 
     private static String name(String raw) {

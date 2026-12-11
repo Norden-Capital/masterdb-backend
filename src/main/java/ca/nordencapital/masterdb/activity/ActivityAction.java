@@ -79,5 +79,20 @@ public enum ActivityAction {
     WORKSPACE_RENAMED,
     WORKSPACE_DELETED,
     /** Owner: the workspaces an Admin may use changed (details: before, after). */
-    USER_WORKSPACES_CHANGED
+    USER_WORKSPACES_CHANGED,
+    /** Brands (details: brand, and what changed). */
+    BRAND_CREATED,
+    BRAND_UPDATED,
+    BRAND_ARCHIVED,
+    BRAND_RESTORED,
+    /** A list's brand was set or changed (details: list, brand, linked = contacts newly linked). */
+    LIST_BRAND_SET,
+    /** Contacts: added by hand, edited, linked to a brand by hand. Target = the contact's address. */
+    CONTACT_CREATED,
+    CONTACT_UPDATED,
+    CONTACT_BRAND_LINKED,
+    /** Two contacts merged: target = the one kept, details.merged = the address that was folded into it. */
+    CONTACTS_MERGED,
+    /** Owner: a contact erased (right to be forgotten). No address in the entry, only the start of its hash. */
+    CONTACT_ERASED
 }

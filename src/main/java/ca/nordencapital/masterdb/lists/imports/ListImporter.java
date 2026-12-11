@@ -3,6 +3,8 @@ package ca.nordencapital.masterdb.lists.imports;
 import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
+import ca.nordencapital.masterdb.contacts.ContactLinker;
+import ca.nordencapital.masterdb.contacts.ErasedEmails;
 import ca.nordencapital.masterdb.lists.ListRow;
 import ca.nordencapital.masterdb.validation.engine.EmailAddress;
 import org.postgresql.PGConnection;
@@ -71,6 +73,7 @@ public class ListImporter implements DisposableBean {
     private final Clock clock;
     private final TransactionTemplate tx;
     private final int chunk;
+    private final ContactLinker linker;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "list-import");
         t.setDaemon(true);
@@ -81,7 +84,9 @@ public class ListImporter implements DisposableBean {
     private volatile boolean shuttingDown;
 
     public ListImporter(JdbcTemplate jdbc, DataSource dataSource, ListFiles files, ActivityLog activity, Clock clock,
-            PlatformTransactionManager transactions, @Value("${app.lists.import-chunk:50000}") int chunk) {
+            PlatformTransactionManager transactions, @Value("${app.lists.import-chunk:50000}") int chunk,
+            ContactLinker linker) {
+        this.linker = linker;
         this.jdbc = jdbc;
         this.dataSource = dataSource;
         this.files = files;
@@ -216,7 +221,7 @@ public class ListImporter implements DisposableBean {
     // ---- the import ----------------------------------------------------------------
 
     record Report(long totalLines, long invalid, long valid, long duplicates, int records, int parts,
-            long inOtherLists) {
+            long inOtherLists, long erased) {
     }
 
     private void check(long id) {
@@ -240,7 +245,18 @@ public class ListImporter implements DisposableBean {
         long invalid = counts[1];
         int valid = (int) counts[2];
         check(id);
+        // Erased addresses (right to be forgotten) never come back.
+        long erased = 0;
+        if (Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from erased_emails)", Boolean.class))) {
+            erased = jdbc.update("delete from list_import_rows r where r.list_id = ? and " + ErasedEmails.sql("r.norm")
+                    + " in (select email_hash from erased_emails)", id);
+        }
+        long kept = valid - erased;
         jdbc.execute("analyze list_import_rows");
+        String brandName = l.brandId() == null ? null : jdbc.query("select name from brands where id = ?",
+                (rs, n) -> rs.getString(1), l.brandId()).stream().findFirst().orElse(null);
+        ContactLinker.ListRef ref = new ContactLinker.ListRef(l.id(), l.publicId(), l.name(), l.workspaceId(),
+                brandName == null ? null : l.brandId(), brandName);
 
         // 2. Contacts and members, chunk by chunk.
         jdbc.update("update lists set import_phase = 'SAVING', import_done = 0, import_total = ? where id = ?", valid,
@@ -255,14 +271,18 @@ public class ListImporter implements DisposableBean {
             int to = Math.min(valid, start + chunk - 1);
             int base = members;
             Integer added = tx.execute(s -> {
-                jdbc.update("insert into contacts (email, domain) select norm, domain from list_import_rows where "
-                        + "list_id = ? and seq between ? and ? on conflict (email) do nothing", id, from, to);
-                return jdbc.update("insert into list_members (list_id, seq, part_no, contact_id, email, fields) "
+                Timestamp now = Timestamp.from(clock.instant());
+                linker.createFromImport(id, from, to, now);
+                int n = jdbc.update("insert into list_members (list_id, seq, part_no, contact_id, email, fields) "
                         + "select ?, (? + s.rn)::int, case when ? > 0 then ((? + s.rn - 1) / ? + 1)::int else 1 end, "
                         + "c.id, s.email, s.fields from (select s.*, row_number() over (order by s.seq) as rn from "
                         + "list_import_rows s where s.list_id = ? and s.seq between ? and ?" + dedupe + ") s "
                         + "join contacts c on c.email = s.norm", id, base, split, base, Math.max(split, 1), id, from,
                         to);
+                if (n > 0) {
+                    linker.imported(ref, base + 1, base + n, now);
+                }
+                return n;
             });
             members += added == null ? 0 : added;
             jdbc.update("update lists set import_done = ? where id = ?", to, id);
@@ -272,11 +292,11 @@ public class ListImporter implements DisposableBean {
         // 3. The report, the parts, done.
         long duplicates;
         if (l.removeDuplicates()) {
-            duplicates = valid - members;
+            duplicates = kept - members;
         } else {
             Long distinct = jdbc.queryForObject("select count(distinct norm) from list_import_rows where list_id = ?",
                     Long.class, id);
-            duplicates = valid - (distinct == null ? 0 : distinct);
+            duplicates = kept - (distinct == null ? 0 : distinct);
         }
         // Only the lists of the same workspace: another business's lists are none of this one's business.
         Long others = jdbc.queryForObject("select count(distinct m.contact_id) from list_members m where m.list_id = ? "
@@ -284,7 +304,8 @@ public class ListImporter implements DisposableBean {
                 + "m.contact_id and o.list_id <> ? and ol.workspace_id = ?)", Long.class, id, id, l.workspaceId());
         long inOtherLists = others == null ? 0 : others;
         int finalMembers = members;
-        Report report = new Report(totalLines, invalid, valid, duplicates, members, 0, inOtherLists);
+        long erasedFinal = erased;
+        Report report = new Report(totalLines, invalid, valid, duplicates, members, 0, inOtherLists, erased);
         int parts = tx.execute(s -> {
             check(id);
             int p = jdbc.update("insert into list_parts (list_id, part_no, records, first_seq, last_seq) select ?, "
@@ -294,10 +315,10 @@ public class ListImporter implements DisposableBean {
             boolean empty = finalMembers == 0;
             int n = jdbc.update("update lists set status = ?, message = ?, import_phase = null, total_lines = ?, "
                     + "invalid = ?, duplicates = ?, in_other_lists = ?, records = ?, parts = ?, imported_at = ?, "
-                    + "updated_at = ? where id = ? and status = 'IMPORTING'", empty ? "FAILED" : "READY",
+                    + "updated_at = ?, erased = ? where id = ? and status = 'IMPORTING'", empty ? "FAILED" : "READY",
                     empty ? "No valid email address in the chosen column. Delete the list and try again with "
                             + "another column." : null, totalLines, invalid, duplicates, inOtherLists, finalMembers, p,
-                    now, now, id);
+                    now, now, erasedFinal, id);
             if (n == 0) {
                 throw new Cancelled();
             }
@@ -310,6 +331,9 @@ public class ListImporter implements DisposableBean {
             d.put("duplicatesRemoved", l.removeDuplicates());
             d.put("inOtherLists", inOtherLists);
             d.put("parts", p);
+            if (erasedFinal > 0) {
+                d.put("erased", erasedFinal);
+            }
             activity.recordIn(l.workspaceId(), empty ? ActivityAction.LIST_IMPORT_FAILED : ActivityAction.LIST_IMPORTED,
                     Party.label("MasterDB"), Party.label(l.name()), d);
             return p;
@@ -317,7 +341,7 @@ public class ListImporter implements DisposableBean {
         jdbc.update("delete from list_import_rows where list_id = ?", id);
         files.delete(l.publicId());
         return new Report(report.totalLines(), report.invalid(), report.valid(), report.duplicates(),
-                report.records(), parts, report.inOtherLists());
+                report.records(), parts, report.inOtherLists(), report.erased());
     }
 
     /** Streams the file into list_import_rows; returns {lines, invalid, valid}. */

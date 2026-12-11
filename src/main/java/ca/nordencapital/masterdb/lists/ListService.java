@@ -4,6 +4,9 @@ import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
+import ca.nordencapital.masterdb.brands.BrandService;
+import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
+import ca.nordencapital.masterdb.contacts.ContactLinker;
 import ca.nordencapital.masterdb.lists.ListRow.Source;
 import ca.nordencapital.masterdb.lists.ListRow.Status;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
@@ -50,14 +53,18 @@ public class ListService {
     private final Clock clock;
     private final TransactionTemplate tx;
     private final ObjectProvider<ListHooks> hooks;
+    private final BrandService brands;
+    private final ContactLinker linker;
 
     public ListService(JdbcTemplate jdbc, ActivityLog activity, Clock clock, PlatformTransactionManager transactions,
-            ObjectProvider<ListHooks> hooks) {
+            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker) {
         this.jdbc = jdbc;
         this.activity = activity;
         this.clock = clock;
         this.tx = new TransactionTemplate(transactions);
         this.hooks = hooks;
+        this.brands = brands;
+        this.linker = linker;
     }
 
     // ---- views -------------------------------------------------------------------
@@ -69,9 +76,16 @@ public class ListService {
     public record Progress(String phase, long done, long total) {
     }
 
-    /** The import report. {@code imported} = members of the list. */
+    /**
+     * The import report. {@code imported} = members of the list; {@code erased} = addresses skipped because they
+     * were erased (right to be forgotten).
+     */
     public record Report(long totalLines, int imported, long invalid, long duplicates, boolean duplicatesRemoved,
-            long inOtherLists) {
+            long inOtherLists, long erased) {
+    }
+
+    /** The brand the list's contacts are linked to. */
+    public record BrandRef(UUID publicId, String name, boolean archived) {
     }
 
     /** The column choice of the file. */
@@ -85,7 +99,7 @@ public class ListService {
     public record ListView(UUID publicId, String name, String esp, String country, String vertical,
             boolean removeDuplicates, int splitSize, Source source, String sourceName, Status status, String message,
             int records, int parts, Upload upload, Progress progress, Report report, Mapping mapping,
-            Validation validation, String createdBy, Instant createdAt, Instant importedAt) {
+            Validation validation, String createdBy, Instant createdAt, Instant importedAt, BrandRef brand) {
     }
 
     public record PartView(UUID publicId, int partNo, int records, int firstSeq, int lastSeq,
@@ -199,7 +213,7 @@ public class ListService {
     public ListView view(ListRow l) {
         boolean imported = l.status() == Status.READY;
         Report report = l.importedAt() == null && !imported ? null : new Report(l.totalLines(), l.records(),
-                l.invalid(), l.duplicates(), l.removeDuplicates(), l.inOtherLists());
+                l.invalid(), l.duplicates(), l.removeDuplicates(), l.inOtherLists(), l.erased());
         Progress progress = l.status() == Status.IMPORTING || l.status() == Status.QUEUED
                 ? new Progress(l.importPhase() == null ? "QUEUED" : l.importPhase(), l.importDone(), l.importTotal())
                 : null;
@@ -211,7 +225,16 @@ public class ListService {
         return new ListView(l.publicId(), l.name(), l.esp(), l.country(), l.vertical(), l.removeDuplicates(),
                 l.splitSize(), l.source(), l.sourceName(), l.status(), l.message(), l.records(), l.parts(),
                 new Upload(l.fileSize(), l.received()), progress, report, mapping, validation, l.actorLabel(),
-                l.createdAt(), l.importedAt());
+                l.createdAt(), l.importedAt(), brand(l.brandId()));
+    }
+
+    private BrandRef brand(Long brandId) {
+        if (brandId == null) {
+            return null;
+        }
+        return jdbc.query("select public_id, name, archived_at from brands where id = ?", (rs, n) -> new BrandRef(
+                rs.getObject(1, UUID.class), rs.getString(2), rs.getTimestamp(3) != null), brandId).stream()
+                .findFirst().orElse(null);
     }
 
     private ListHooks.RunningJob running(long listId, Integer part) {
@@ -332,6 +355,39 @@ public class ListService {
             changed(d, "country", l.country(), country);
             changed(d, "vertical", l.vertical(), vertical);
             activity.record(ActivityAction.LIST_UPDATED, Party.of(caller), Party.label(name), d);
+        });
+        return view(find(publicId));
+    }
+
+    /**
+     * Sets (or changes) the brand the list's contacts belong to. A ready list's
+     * contacts are linked at once (those already linked keep their first
+     * source); a list not imported yet links them when the import runs. Not
+     * while the import is running.
+     */
+    public ListView setBrand(AuthPrincipal caller, UUID publicId, UUID brandId) {
+        ListRow l = find(publicId);
+        if (brandId == null) {
+            throw BadRequestException.validation("brandId", "is required");
+        }
+        BrandRow b = brands.usable("brandId", brandId);
+        if (l.status().busy()) {
+            throw new ConflictException("This list is being imported. Set its brand once the import is done.");
+        }
+        if (b.id() == (l.brandId() == null ? -1 : l.brandId())) {
+            return view(l);
+        }
+        BrandRef before = brand(l.brandId());
+        tx.executeWithoutResult(s -> {
+            Timestamp now = Timestamp.from(clock.instant());
+            jdbc.update("update lists set brand_id = ?, updated_at = ? where id = ?", b.id(), now, l.id());
+            int linked = l.status() != Status.READY ? 0 : linker.link(new ContactLinker.ListRef(l.id(), l.publicId(),
+                    l.name(), l.workspaceId(), b.id(), b.name()), null, null, now, Party.of(caller));
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("list", l.publicId().toString());
+            d.put("brand", (before == null ? "—" : before.name()) + " → " + b.name());
+            d.put("linked", linked);
+            activity.record(ActivityAction.LIST_BRAND_SET, Party.of(caller), Party.label(l.name()), d);
         });
         return view(find(publicId));
     }

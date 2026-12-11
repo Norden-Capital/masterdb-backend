@@ -4,6 +4,8 @@ import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
+import ca.nordencapital.masterdb.brands.BrandService;
+import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
 import ca.nordencapital.masterdb.lists.ListHooks;
 import ca.nordencapital.masterdb.lists.ListRow;
 import ca.nordencapital.masterdb.lists.ListRow.Source;
@@ -74,12 +76,14 @@ public class ListUploadService implements ListHooks {
     private final long chunkMax;
     private final Duration uploadExpiry;
     private final Map<UUID, Object> locks = new ConcurrentHashMap<>();
+    private final BrandService brands;
 
     public ListUploadService(JdbcTemplate jdbc, ListService lists, ListFiles files, ListImporter importer,
             DriveDownloader drive, UploadFinish finish, ActivityLog activity, Clock clock,
             PlatformTransactionManager transactions,
             @Value("${app.lists.chunk-max:4MB}") DataSize chunkMax,
-            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry) {
+            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry, BrandService brands) {
+        this.brands = brands;
         this.jdbc = jdbc;
         this.lists = lists;
         this.files = files;
@@ -94,7 +98,7 @@ public class ListUploadService implements ListHooks {
     }
 
     public record CreateRequest(String name, String esp, String country, String vertical, Boolean removeDuplicates,
-            Integer splitBy, Source source, String fileName, Long fileSize, String driveUrl) {
+            Integer splitBy, Source source, String fileName, Long fileSize, String driveUrl, UUID brandId) {
     }
 
     /** Where an upload stands: bytes the server has on disk out of the file's size. */
@@ -145,6 +149,8 @@ public class ListUploadService implements ListHooks {
             sourceName = req.driveUrl().trim();
         }
         long workspaceId = CurrentWorkspace.id();
+        BrandRow brand = req.brandId() == null ? null : brands.usable("brandId", req.brandId());
+        Long brandId = brand == null ? null : brand.id();
         UUID publicId = UUID.randomUUID();
         files.create(publicId, size == null ? 0 : size);
         Timestamp now = Timestamp.from(clock.instant());
@@ -155,11 +161,11 @@ public class ListUploadService implements ListHooks {
             id = tx.execute(s -> {
                 Long newId = jdbc.queryForObject("insert into lists (public_id, name, esp, country, vertical, "
                         + "remove_duplicates, split_size, source, source_name, status, file_size, actor_public_id, "
-                        + "actor_label, created_at, updated_at, workspace_id) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                        + "returning id",
+                        + "actor_label, created_at, updated_at, workspace_id, brand_id) values "
+                        + "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id",
                         Long.class, publicId, name, esp, country, vertical, dedupe, split, source.name(), sourceName,
                         status.name(), sizeFinal, caller.userPublicId(), cut(caller.email(), 254), now, now,
-                        workspaceId);
+                        workspaceId, brandId);
                 Map<String, Object> d = new LinkedHashMap<>();
                 d.put("list", publicId.toString());
                 d.put("source", source.name());
@@ -169,6 +175,9 @@ public class ListUploadService implements ListHooks {
                 }
                 d.put("removeDuplicates", dedupe);
                 d.put("splitBy", split);
+                if (brand != null) {
+                    d.put("brand", brand.name());
+                }
                 activity.record(ActivityAction.LIST_CREATED, Party.of(caller), Party.label(name), d);
                 return newId;
             });

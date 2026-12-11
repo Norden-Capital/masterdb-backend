@@ -21,6 +21,7 @@ import static ca.nordencapital.masterdb.auth.permission.Action.VIEW;
  */
 public enum Module {
     DASHBOARD("Dashboard", EnumSet.of(VIEW)),
+    /** Contacts of the current workspace: add by hand, edit and link to a brand (EDIT), merge (DELETE) (V26). */
     CONTACTS("Contacts", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
     VALIDATION("Validation", EnumSet.of(VIEW, RUN, EXPORT, DELETE)),
     /** VPS servers: add, connect over SSH, health, domain link (V12; replaced the unused VALIDATION_SERVERS). */
@@ -38,7 +39,9 @@ public enum Module {
     /** Namecheap account, domains, DNS records and DNS health (V8). */
     DNS("DNS management", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
     /** Lists: upload (CREATE), edit details, delete, export members, validate a list (RUN, with VALIDATION:RUN) (V19). */
-    LISTS("Lists", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT, RUN));
+    LISTS("Lists", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT, RUN)),
+    /** Brands of the current workspace: add (CREATE), rename, edit, archive and restore (EDIT) (V25). */
+    BRANDS("Brands", EnumSet.of(VIEW, CREATE, EDIT));
 
     private final String label;
     private final Set<Action> actions;
