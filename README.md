@@ -190,7 +190,8 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
 | Module | Actions |
 | --- | --- |
 | `DASHBOARD` | VIEW (added in M2, `V7__dashboard_permission.sql`: existing non-owner accounts got it) |
-| `CONTACTS`, `SEGMENTS`, `SUPPRESSION` | VIEW, CREATE, EDIT, DELETE, EXPORT |
+| `CONTACTS`, `SEGMENTS` | VIEW, CREATE, EDIT, DELETE, EXPORT |
+| `SUPPRESSION` | **Retired** in `V27` (never used; replaced by `DO_NOT_EMAIL`): not grantable, its rows were deleted |
 | `VALIDATION` | VIEW, RUN, EXPORT, DELETE |
 | `SERVERS` | VIEW, CREATE, EDIT, DELETE, RUN (`V12__servers.sql`; replaced the unused `VALIDATION_SERVERS`, whose grants moved over) |
 | `MTA` | VIEW, CREATE, EDIT, DELETE, RUN (`V12__servers.sql`; nobody gets it automatically) |
@@ -199,6 +200,9 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
 | `SETTINGS` | VIEW, EDIT |
 | `DNS` | VIEW, CREATE, EDIT, DELETE, RUN (`V8__dns_namecheap_account.sql`; nobody gets it automatically) |
 | `LISTS` | VIEW, CREATE, EDIT, DELETE, EXPORT, RUN (`V19__lists.sql`; whoever had a `CONTACTS` action got the same `LISTS` action, since the Lists page used the Contacts permission before) |
+| `BRANDS` | VIEW, CREATE, EDIT (`V25`; nobody gets it automatically) |
+| `CONSENT` | VIEW (wordings), CREATE (add a wording version, record an opt-in) (`V27`; nobody gets it automatically) |
+| `DO_NOT_EMAIL` | VIEW (the page), CREATE (block), DELETE (remove a business/brand block), EXPORT (CSV) (`V27`; nobody gets it automatically). Removing a **global** block is the Owner's alone |
 
 - **The Owner holds every permission** and needs no rows.
 - **Administration is Owner only:** the activity log and Backups (`@OwnerOnly` on the
@@ -710,9 +714,84 @@ import (`erased` in the import report) and refused by hand (409 `CONTACT_ERASED`
 Activity: `CONTACT_CREATED`, `CONTACT_UPDATED` (field names only, never values),
 `CONTACT_BRAND_LINKED`, `CONTACTS_MERGED`, `CONTACT_ERASED`.
 
-**Hooks for later modules:** consent/opt-in, unsubscribes (per workspace/brand) and global blocks
-key on `contacts.id` (+ `brand_id`); each adds its event types to `chk_contact_events_type` and
-`ContactEventType`.
+Each row of `GET /contacts` and the detail also carry `blocks` (active Do Not Email blocks seen
+in this workspace: `{publicId, scope, reason, brand?, createdAt}`, global first); the list takes
+`blocked=ANY|GLOBAL|BUSINESS|NONE`. Consent and blocks: see the next two sections.
+
+#### Consent (module 4)
+
+`consent/` (V27). **Wordings** are the exact words shown on a form, per brand, numbered 1, 2, 3 …
+per brand: a new version is a new row, and a database trigger refuses any `UPDATE`/`DELETE` of
+`consent_wordings`. Type `EXPRESS` (no end) or `IMPLIED` (ends `impliedMonths` after the opt-in,
+default 24). An **opt-in** (`consent_records`) ties a contact to a wording version (its brand is
+the consent's brand) with its proof: `source` (free text, e.g. "Website form"), `optedInAt`
+(default now, never in the future), and the `ip` and/or the `form`/page; `note` optional. The
+trigger refuses any edit (only `contact_id` may change, for a merge) and any delete outside an
+erasure (the erase transaction sets `masterdb.erasing = on`). Wordings are per brand: consent for
+one brand (or business) never covers another.
+
+**Status per brand:** `NONE` (no opt-in) → `VALID`; `EXPIRED` (implied, past `expiresAt`);
+`WITHDRAWN` (an unsubscribe of that brand or its whole business, active or since removed, at or
+after the latest opt-in; a new opt-in is needed). `emailable` = `VALID` and no active block for
+that brand. A new opt-in after an unsubscribe does **not** lift the block: removing it is a
+separate, reasoned step.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/consent/wordings?brand=` → `[{publicId, brand, version, title, text, consentType, impliedMonths, createdAt, createdBy, latest, optIns}]` | CONSENT:VIEW |
+| `POST /api/v1/consent/wordings` `{brandId, title, text, consentType?, impliedMonths?}` → 201 | CONSENT:CREATE |
+| `GET /api/v1/contacts/{id}/consent` → `{brands:[{brand, status, latest, withdrawnAt, blocked, emailable}], history:[…]}` | CONTACTS:VIEW |
+| `POST /api/v1/contacts/{id}/consent` `{wordingId, source, ip?, form?, optedInAt?, note?}` → 201 | CONSENT:CREATE |
+
+Timeline: `CONSENT_GIVEN` (at the opt-in date). Activity: `CONSENT_WORDING_ADDED`, `CONSENT_RECORDED`.
+
+#### Do Not Email (module 5)
+
+`donotemail/` (V27). Blocks live in `suppressions`, **on the normalised address** (not the
+contact id), so an address that is not a contact yet can be blocked and no import or merge can
+bring it back:
+
+| Scope | Reasons | Seen in |
+| --- | --- | --- |
+| `GLOBAL` | `HARD_BOUNCE`, `COMPLAINT`, `SPAM_TRAP`, `MANUAL` | every workspace |
+| `WORKSPACE` (the whole business) | `UNSUBSCRIBE`, `MANUAL` | that workspace |
+| `BRAND` | `UNSUBSCRIBE`, `MANUAL` | that brand's workspace |
+
+One active block per address and scope (a second one answers 200 `created:false` with the
+first). A block is **never deleted**: removing it needs a `note` and stamps `removed_*`; a
+global block can only be removed by the **Owner**. An erasure deletes the address's rows (the
+erased hash keeps it out for good) and an erased address can't be blocked (409 `CONTACT_ERASED`).
+`source`: `MANUAL`, `VALIDATION`, and for later `FEED` (bounces/complaints from the sending
+software) and `UNSUBSCRIBE_LINK`.
+
+**Validation feeds the blocks** (`DoNotEmailService.fromValidationJob`, run when a bulk job
+completes): our SMTP checker's hard-invalid result, category **`BOUNCE`** (the mailbox doesn't
+exist, or the domain takes no mail), becomes a **global `HARD_BOUNCE`** block, source
+`VALIDATION`, `ref_id` = the job, unless the address is already blocked globally. `SOFT_BOUNCE`,
+`REJECT`, `CATCH_ALL`, `UNKNOWN` and `VALID` block nothing, and a later `VALID` never lifts a block.
+Single checks (`/validation/check`) don't block: they are ad-hoc tests. A retried job adds nothing.
+
+**Lists respect blocks** (counted live, so a new block shows at once): the list's `report` has
+`blocked` (members blocked globally, for the whole business, or for the list's brand; a list
+without a brand counts global and business blocks only) and `usable` (= imported − blocked);
+each row of `GET /lists/{id}/emails` has `blocked` (the reason) when blocked; `GET
+/lists/{id}/export?excludeBlocked=true` leaves them out. Blocked addresses are still imported
+(the contact keeps its block); holding them at import is the next module's.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/do-not-email` (`q`, `scope`, `reason`, `brand`, `status` ACTIVE\|REMOVED\|ALL; sort email, createdAt, reason, scope, removedAt) → global blocks + this workspace's: `{publicId, email, scope, brand, reason, source, note, createdAt, createdBy, active, removedAt, removedBy, removedNote, contactId}` | DO_NOT_EMAIL:VIEW |
+| `GET /api/v1/do-not-email/export` (same filters) → CSV, logged `DNE_EXPORTED` | DO_NOT_EMAIL:EXPORT |
+| `POST /api/v1/do-not-email` `{email, scope, brandId?, reason, note}` → 201 `{created, block}` | DO_NOT_EMAIL:CREATE |
+| `POST /api/v1/do-not-email/{id}/remove` `{note}` → the block, marked removed; global: Owner only | DO_NOT_EMAIL:DELETE |
+
+Timeline: `BLOCKED`, `UNBLOCKED` (global ones are shared entries, shown in every workspace).
+Activity: `DNE_BLOCKED`, `DNE_UNBLOCKED`, `DNE_VALIDATION_BLOCKS`, `DNE_EXPORTED`.
+
+**Hooks for later modules:** `DoNotEmailService.add(...)` stores a block from a feed (bounces,
+complaints, unsubscribe links); `Blocks.appliesTo / blocked(...)` give the SQL condition
+"blocked for this brand" for segments, the audience builder and consent-checked imports, which
+apply the consent rule above.
 
 #### Dashboard (M2.4)
 

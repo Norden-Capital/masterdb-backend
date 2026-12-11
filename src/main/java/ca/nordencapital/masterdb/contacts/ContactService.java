@@ -6,6 +6,8 @@ import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.brands.BrandService;
 import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
+import ca.nordencapital.masterdb.donotemail.DoNotEmailService;
+import ca.nordencapital.masterdb.donotemail.DoNotEmailService.ActiveBlock;
 import ca.nordencapital.masterdb.validation.engine.EmailAddress;
 import ca.nordencapital.masterdb.web.error.ApiException;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
@@ -57,12 +59,15 @@ public class ContactService {
     private final BrandService brands;
     private final ActivityLog activity;
     private final Clock clock;
+    private final DoNotEmailService doNotEmail;
 
-    public ContactService(JdbcTemplate jdbc, BrandService brands, ActivityLog activity, Clock clock) {
+    public ContactService(JdbcTemplate jdbc, BrandService brands, ActivityLog activity, Clock clock,
+            DoNotEmailService doNotEmail) {
         this.jdbc = jdbc;
         this.brands = brands;
         this.activity = activity;
         this.clock = clock;
+        this.doNotEmail = doNotEmail;
     }
 
     // ---- views -------------------------------------------------------------------
@@ -79,9 +84,9 @@ public class ContactService {
     public record BrandRef(UUID publicId, String name) {
     }
 
-    /** A row of the Contacts table: only this workspace's brands. */
+    /** A row of the Contacts table: only this workspace's brands; {@code blocks}: active Do Not Email blocks seen here. */
     public record ContactSummary(UUID publicId, String email, String domain, String firstName, String lastName,
-            List<BrandRef> brands, Instant firstSeenAt, Instant createdAt) {
+            List<BrandRef> brands, Instant firstSeenAt, Instant createdAt, List<ActiveBlock> blocks) {
     }
 
     /** A brand the contact belongs to, with where/when that brand first got it. */
@@ -97,14 +102,15 @@ public class ContactService {
 
     public record ContactDetail(UUID publicId, String email, String domain, String firstName, String lastName,
             String phone, Instant createdAt, Instant updatedAt, List<BrandLink> brands, List<ListLink> lists,
-            LatestValidation validation) {
+            LatestValidation validation, List<ActiveBlock> blocks) {
     }
 
     public record TimelineEntry(long id, ContactEventType type, Instant occurredAt, BrandRef brand,
             Map<String, Object> details, String actor, boolean shared) {
     }
 
-    public record Filter(String q, UUID brand, String domain, String source) {
+    /** {@code blocked}: ANY (an active block seen here), GLOBAL, BUSINESS (this business or one of its brands), NONE. */
+    public record Filter(String q, UUID brand, String domain, String source, String blocked) {
     }
 
     public record CreateRequest(String email, UUID brandId, String firstName, String lastName, String phone) {
@@ -165,6 +171,18 @@ public class ContactService {
             where.append(" and c.domain = ?");
             args.add(f.domain().trim().toLowerCase(Locale.ROOT));
         }
+        if (f.blocked() != null && !f.blocked().isBlank()) {
+            String active = "select 1 from suppressions s where s.email = c.email and s.removed_at is null and ";
+            switch (f.blocked().trim().toUpperCase(Locale.ROOT)) {
+                case "ANY" -> where.append(" and exists (" + active + "(s.scope = 'GLOBAL' or s.workspace_id = "
+                        + workspace + "))");
+                case "GLOBAL" -> where.append(" and exists (" + active + "s.scope = 'GLOBAL')");
+                case "BUSINESS" -> where.append(" and exists (" + active + "s.workspace_id = " + workspace + ")");
+                case "NONE" -> where.append(" and not exists (" + active + "(s.scope = 'GLOBAL' or s.workspace_id = "
+                        + workspace + "))");
+                default -> throw BadRequestException.validation("blocked", "must be ANY, GLOBAL, BUSINESS or NONE");
+            }
+        }
         Long total = jdbc.queryForObject("select count(*) from contacts c" + where, Long.class, args.toArray());
         StringBuilder order = new StringBuilder(" order by ");
         for (Sort.Order o : pageable.getSort()) {
@@ -183,10 +201,13 @@ public class ContactService {
                 ts(rs.getTimestamp("first_seen"))}, all.toArray());
         Map<Long, List<BrandRef>> brandsOf = brandRefs(rows.stream().map(r -> ((ContactRow) r[0]).id()).toList(),
                 workspace);
+        Map<String, List<ActiveBlock>> blocksOf = doNotEmail.active(rows.stream().map(r -> ((ContactRow) r[0])
+                .email()).toList(), workspace);
         List<ContactSummary> items = rows.stream().map(r -> {
             ContactRow c = (ContactRow) r[0];
             return new ContactSummary(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(),
-                    brandsOf.getOrDefault(c.id(), List.of()), (Instant) r[1], c.createdAt());
+                    brandsOf.getOrDefault(c.id(), List.of()), (Instant) r[1], c.createdAt(),
+                    blocksOf.getOrDefault(c.email(), List.of()));
         }).toList();
         long count = total == null ? 0 : total;
         int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
@@ -230,7 +251,8 @@ public class ContactService {
                 + "occurred_at desc, id desc limit 1", (rs, n) -> new LatestValidation(rs.getString(1),
                 ts(rs.getTimestamp(2)), rs.getString(3)), c.id(), workspace).stream().findFirst().orElse(null);
         return new ContactDetail(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(), c.phone(),
-                c.createdAt(), c.updatedAt(), links, lists, validation);
+                c.createdAt(), c.updatedAt(), links, lists, validation,
+                doNotEmail.active(List.of(c.email()), workspace).getOrDefault(c.email(), List.of()));
     }
 
     /** Newest first: this workspace's entries and those about the shared record. */
@@ -387,6 +409,9 @@ public class ContactService {
                 other.id());
         int events = jdbc.update("update contact_events set contact_id = ? where contact_id = ?", keep.id(),
                 other.id());
+        // Consent history moves with the person (the only change the V27 trigger allows).
+        int consents = jdbc.update("update consent_records set contact_id = ? where contact_id = ?", keep.id(),
+                other.id());
         jdbc.update("update contacts k set first_name = coalesce(k.first_name, o.first_name), last_name = "
                 + "coalesce(k.last_name, o.last_name), phone = coalesce(k.phone, o.phone), created_at = least("
                 + "k.created_at, o.created_at), updated_at = ? from contacts o where k.id = ? and o.id = ?", now,
@@ -397,6 +422,7 @@ public class ContactService {
         d.put("mergedId", other.publicId().toString());
         d.put("listRows", members);
         d.put("events", events);
+        d.put("consents", consents);
         event(keep.id(), null, null, ContactEventType.MERGED, d, null, Party.of(caller), now);
         Map<String, Object> a = new LinkedHashMap<>();
         a.put("kept", keep.publicId().toString());
@@ -420,6 +446,8 @@ public class ContactService {
         }
         String hash = ErasedEmails.hash(c.email());
         Timestamp now = Timestamp.from(clock.instant());
+        // Consent history may only be deleted by an erasure (V27 trigger); this transaction is one.
+        jdbc.queryForObject("select set_config('masterdb.erasing', 'on', true)", String.class);
         jdbc.update("insert into erased_emails (email_hash, erased_at, actor_public_id, actor_label) values (?,?,?,?) "
                 + "on conflict do nothing", hash, now, caller.userPublicId(), cut(caller.email(), 254));
         // Ids this record carried before merges: their log entries name the address too.
@@ -445,6 +473,11 @@ public class ContactService {
                 + "where lower(email) = ?", c.email());
         String in = ids.stream().map(id -> "'" + id + "'").collect(Collectors.joining(","));
         jdbc.update("update activity_log set target_label = 'Erased contact' where target_public_id in (" + in + ")");
+        // Do Not Email rows name the address: they go (the erased hash already keeps it out for good).
+        jdbc.update("update activity_log set target_label = 'Erased contact' where lower(target_label) = ? and action "
+                + "in ('DNE_BLOCKED', 'DNE_UNBLOCKED')", c.email());
+        int blocks = jdbc.update("delete from suppressions where email = ?", c.email());
+        int consents = jdbc.update("delete from consent_records where contact_id = ?", c.id());
         int brandLinks = jdbc.update("delete from contact_brands where contact_id = ?", c.id());
         jdbc.update("delete from contacts where id = ?", c.id());
         Map<String, Object> d = new LinkedHashMap<>();
@@ -453,6 +486,8 @@ public class ContactService {
         d.put("brandLinks", brandLinks);
         d.put("validationResults", results);
         d.put("singleChecks", checks);
+        d.put("blocks", blocks);
+        d.put("consents", consents);
         activity.record(ActivityAction.CONTACT_ERASED, Party.of(caller), Party.label("Erased contact"), d);
     }
 

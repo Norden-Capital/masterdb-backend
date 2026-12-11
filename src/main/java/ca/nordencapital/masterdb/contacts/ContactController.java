@@ -68,19 +68,21 @@ public class ContactController {
 
     @Operation(summary = "Contacts", description = "Contacts linked to a brand of the current workspace, newest "
             + "first. `q` searches the address and the name; `brand` (brand public id), `source` LIST_IMPORT|MANUAL "
-            + "(how a brand of this workspace got it), `domain` (exact). Sort: email, domain, name, createdAt, "
-            + "firstSeenAt.")
+            + "(how a brand of this workspace got it), `domain` (exact), `blocked` ANY|GLOBAL|BUSINESS|NONE (Do Not "
+            + "Email). Each row has its active `blocks` seen here. Sort: email, domain, name, createdAt, firstSeenAt.")
     @RequiresPermission(module = Module.CONTACTS, action = Action.VIEW)
     @GetMapping
     public PageResponse<ContactSummary> list(@RequestParam(required = false) String q,
             @RequestParam(required = false) UUID brand, @RequestParam(required = false) String source,
-            @RequestParam(required = false) String domain, @ParameterObject PageParams params) {
-        return contacts.page(new Filter(q, brand, domain, source),
+            @RequestParam(required = false) String domain, @RequestParam(required = false) String blocked,
+            @ParameterObject PageParams params) {
+        return contacts.page(new Filter(q, brand, domain, source, blocked),
                 params.toPageable(ContactService.SORT_COLUMNS.keySet(), Sort.unsorted()));
     }
 
     @Operation(summary = "One contact", description = "With this workspace's brands (and each brand's first "
-            + "source), its lists here and its latest validation here.")
+            + "source), its lists here, its latest validation here and its active Do Not Email `blocks` (global, and "
+            + "this business's and brands').")
     @RequiresPermission(module = Module.CONTACTS, action = Action.VIEW)
     @GetMapping("/{id}")
     public ContactDetail get(@PathVariable UUID id) {

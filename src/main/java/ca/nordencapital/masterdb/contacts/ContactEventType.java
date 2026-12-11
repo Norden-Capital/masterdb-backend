@@ -17,5 +17,14 @@ public enum ContactEventType {
     /** Another contact was merged into this one (details: merged = its address). Shown in every workspace. */
     MERGED,
     /** A validation job of this workspace checked the address (details: category, job, jobName). */
-    VALIDATED
+    VALIDATED,
+    /** An opt-in for a brand of this workspace (details: version, title, consentType, source, form, ip, optedInAt). */
+    CONSENT_GIVEN,
+    /**
+     * The address was put on Do Not Email (details: scope, reason, source, note, brandName / jobName). A global
+     * block is shown in every workspace; a business or brand block only in its workspace.
+     */
+    BLOCKED,
+    /** A block was removed (details: scope, reason, note). Same visibility as {@link #BLOCKED}. */
+    UNBLOCKED
 }

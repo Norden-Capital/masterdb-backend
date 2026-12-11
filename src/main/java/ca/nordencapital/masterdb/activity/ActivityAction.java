@@ -94,5 +94,17 @@ public enum ActivityAction {
     /** Two contacts merged: target = the one kept, details.merged = the address that was folded into it. */
     CONTACTS_MERGED,
     /** Owner: a contact erased (right to be forgotten). No address in the entry, only the start of its hash. */
-    CONTACT_ERASED
+    CONTACT_ERASED,
+    /** A new consent wording version for a brand (details: brand, version, consentType). */
+    CONSENT_WORDING_ADDED,
+    /** An opt-in recorded on a contact. Target = the contact (details: brand, version, source). */
+    CONSENT_RECORDED,
+    /** Do Not Email: an address blocked by hand. Target = the address (details: scope, reason, brand). */
+    DNE_BLOCKED,
+    /** Do Not Email: a block removed (details: scope, reason, brand, note). Global ones: Owner only. */
+    DNE_UNBLOCKED,
+    /** A completed validation job blocked its hard bounces globally (details: job, blocked). */
+    DNE_VALIDATION_BLOCKS,
+    /** The Do Not Email page exported as CSV (details: rows). */
+    DNE_EXPORTED
 }

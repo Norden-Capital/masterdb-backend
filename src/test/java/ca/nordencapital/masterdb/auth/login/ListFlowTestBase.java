@@ -50,6 +50,8 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         jdbc.update("update validation_jobs set status = 'STOPPED'");
         jdbc.update("delete from validation_jobs");
         jdbc.update("delete from list_import_rows");
+        // Consent history refuses row deletes (V27 trigger); TRUNCATE skips row triggers.
+        jdbc.update("truncate consent_records, consent_wordings, suppressions");
         jdbc.update("delete from lists");
         jdbc.update("delete from contacts");
         jdbc.update("delete from erased_emails");
@@ -150,9 +152,13 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         return waitFor(id, "\"status\":\"READY\"", "\"status\":\"FAILED\"");
     }
 
-    /** Polls the list until its body contains one of the texts (10 s at most). */
+    /**
+     * Polls the list until its body contains one of the texts (120 s at most: the 7,000-row import runs in 3-row
+     * chunks, 2,334 transactions, and takes 11–50 s depending on what earlier tests left in the database; a
+     * passing test returns as soon as the text shows).
+     */
     String waitFor(String id, String... texts) throws Exception {
-        Instant end = Instant.now().plus(Duration.ofSeconds(15));
+        Instant end = Instant.now().plus(Duration.ofSeconds(120));
         String body = get("/api/v1/lists/" + id).body();
         while (Arrays.stream(texts).noneMatch(body::contains) && Instant.now().isBefore(end)) {
             Thread.sleep(50);

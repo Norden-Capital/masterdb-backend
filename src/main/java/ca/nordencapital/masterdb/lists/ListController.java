@@ -89,7 +89,8 @@ public class ListController {
     }
 
     @Operation(summary = "A list's addresses", description = "File order, with the file's own columns. `part` "
-            + "limits to one part; `q` searches the address.")
+            + "limits to one part; `q` searches the address. `blocked` = the reason of an active Do Not Email block "
+            + "for the list's brand (HARD_BOUNCE, UNSUBSCRIBE, …), else null.")
     @RequiresPermission(module = Module.LISTS, action = Action.VIEW)
     @GetMapping("/{id}/emails")
     public PageResponse<Member> emails(@PathVariable UUID id, @RequestParam(required = false) Integer part,
@@ -129,17 +130,20 @@ public class ListController {
     }
 
     @Operation(summary = "Export a list", description = "CSV of the list (or one `part`) in file order, with the "
-            + "file's own columns (UTF-8 BOM; cells starting with = + - @ defused). Logged.")
+            + "file's own columns (UTF-8 BOM; cells starting with = + - @ defused). `excludeBlocked=true` leaves out "
+            + "the addresses on Do Not Email for the list's brand. Logged.")
     @RequiresPermission(module = Module.LISTS, action = Action.EXPORT)
     @GetMapping("/{id}/export")
     @Transactional
     public void export(@AuthenticationPrincipal AuthPrincipal caller, @PathVariable UUID id,
-            @RequestParam(required = false) Integer part, HttpServletResponse response) throws IOException {
+            @RequestParam(required = false) Integer part,
+            @RequestParam(required = false, defaultValue = "false") boolean excludeBlocked,
+            HttpServletResponse response) throws IOException {
         ListRow l = lists.find(id);
         String file = ResultsController.slug(l.name()) + (part == null ? "" : "-part-" + part) + ".csv";
         PrintWriter[] out = {null};
         int[] width = {1};
-        lists.export(caller, id, part, header -> {
+        lists.export(caller, id, part, excludeBlocked, header -> {
             // Headers only once the checks passed (a refusal stays a normal error answer).
             response.setContentType("text/csv; charset=UTF-8");
             response.setCharacterEncoding(StandardCharsets.UTF_8.name());

@@ -7,6 +7,8 @@ import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.brands.BrandService;
 import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
 import ca.nordencapital.masterdb.contacts.ContactLinker;
+import ca.nordencapital.masterdb.donotemail.Blocks;
+import ca.nordencapital.masterdb.donotemail.DoNotEmailService;
 import ca.nordencapital.masterdb.lists.ListRow.Source;
 import ca.nordencapital.masterdb.lists.ListRow.Status;
 import ca.nordencapital.masterdb.web.error.BadRequestException;
@@ -55,9 +57,10 @@ public class ListService {
     private final ObjectProvider<ListHooks> hooks;
     private final BrandService brands;
     private final ContactLinker linker;
+    private final DoNotEmailService doNotEmail;
 
     public ListService(JdbcTemplate jdbc, ActivityLog activity, Clock clock, PlatformTransactionManager transactions,
-            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker) {
+            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker, DoNotEmailService doNotEmail) {
         this.jdbc = jdbc;
         this.activity = activity;
         this.clock = clock;
@@ -65,6 +68,7 @@ public class ListService {
         this.hooks = hooks;
         this.brands = brands;
         this.linker = linker;
+        this.doNotEmail = doNotEmail;
     }
 
     // ---- views -------------------------------------------------------------------
@@ -78,10 +82,11 @@ public class ListService {
 
     /**
      * The import report. {@code imported} = members of the list; {@code erased} = addresses skipped because they
-     * were erased (right to be forgotten).
+     * were erased (right to be forgotten). {@code blocked} = members on Do Not Email for the list's brand (global and
+     * business blocks; brand blocks only when the list has a brand), counted live; {@code usable} = imported - blocked.
      */
     public record Report(long totalLines, int imported, long invalid, long duplicates, boolean duplicatesRemoved,
-            long inOtherLists, long erased) {
+            long inOtherLists, long erased, long blocked, long usable) {
     }
 
     /** The brand the list's contacts are linked to. */
@@ -109,7 +114,8 @@ public class ListService {
     public record Detail(ListView list, List<PartView> parts) {
     }
 
-    public record Member(int seq, int partNo, String email, List<String> fields) {
+    /** {@code blocked}: the reason of an active Do Not Email block for the list's brand, else null. */
+    public record Member(int seq, int partNo, String email, List<String> fields, String blocked) {
     }
 
     public record Facets(List<String> esp, List<String> country, List<String> vertical) {
@@ -212,8 +218,10 @@ public class ListService {
 
     public ListView view(ListRow l) {
         boolean imported = l.status() == Status.READY;
+        long blocked = imported ? doNotEmail.blockedInList(l) : 0;
         Report report = l.importedAt() == null && !imported ? null : new Report(l.totalLines(), l.records(),
-                l.invalid(), l.duplicates(), l.removeDuplicates(), l.inOtherLists(), l.erased());
+                l.invalid(), l.duplicates(), l.removeDuplicates(), l.inOtherLists(), l.erased(), blocked,
+                Math.max(0, l.records() - blocked));
         Progress progress = l.status() == Status.IMPORTING || l.status() == Status.QUEUED
                 ? new Progress(l.importPhase() == null ? "QUEUED" : l.importPhase(), l.importDone(), l.importTotal())
                 : null;
@@ -277,14 +285,16 @@ public class ListService {
             total = Math.max(0, last - first + 1);
             long from = first + pageable.getOffset();
             long to = Math.min(last, from + pageable.getPageSize() - 1);
-            items = from > last ? List.of() : jdbc.query("select seq, part_no, email, fields from list_members where "
-                    + "list_id = ? and seq between ? and ? order by seq", MEMBER, l.id(), from, to);
+            items = from > last ? List.of() : jdbc.query("select seq, part_no, email, fields, " + blockedColumn(l)
+                    + " from list_members m where list_id = ? and seq between ? and ? order by seq", MEMBER, l.id(), from,
+                    to);
         } else {
             Long n = jdbc.queryForObject("select count(*) from list_members where list_id = ? and seq between ? and ? "
                     + "and lower(email) like ? escape '\\'", Long.class, l.id(), first, last, like(q));
             total = n == null ? 0 : n;
-            items = jdbc.query("select seq, part_no, email, fields from list_members where list_id = ? and seq between "
-                            + "? and ? and lower(email) like ? escape '\\' order by seq limit ? offset ?", MEMBER, l.id(),
+            items = jdbc.query("select seq, part_no, email, fields, " + blockedColumn(l) + " from list_members m where "
+                            + "list_id = ? and seq between ? and ? and lower(email) like ? escape '\\' order by seq limit ? "
+                            + "offset ?", MEMBER, l.id(),
                     first, last, like(q), pageable.getPageSize(), pageable.getOffset());
         }
         int pages = (int) ((total + pageable.getPageSize() - 1) / pageable.getPageSize());
@@ -292,14 +302,23 @@ public class ListService {
     }
 
     static final org.springframework.jdbc.core.RowMapper<Member> MEMBER = (rs, n) -> new Member(rs.getInt(1),
-            rs.getInt(2), rs.getString(3), ListRow.strings(rs.getString(4)));
+            rs.getInt(2), rs.getString(3), ListRow.strings(rs.getString(4)),
+            rs.getMetaData().getColumnCount() >= 5 ? rs.getString(5) : null);
+
+    /** The reason of a member's active block for the list's brand (global first), as a select column. */
+    private static String blockedColumn(ListRow l) {
+        return "(select s.reason from contacts c join suppressions s on s.email = c.email where c.id = m.contact_id "
+                + "and " + Blocks.appliesTo("s", l.workspaceId(), l.brandId()) + " order by (s.scope = 'GLOBAL') desc "
+                + "limit 1) as blocked";
+    }
 
     /**
      * Streams the members of a list (or one part) in file order, with the
-     * file's own columns; returns how many. Logged.
+     * file's own columns; returns how many. {@code excludeBlocked}: leave out
+     * the addresses on Do Not Email for the list's brand. Logged.
      */
-    public int export(AuthPrincipal caller, UUID publicId, Integer partNo, Consumer<List<String>> header,
-            Consumer<Member> sink) {
+    public int export(AuthPrincipal caller, UUID publicId, Integer partNo, boolean excludeBlocked,
+            Consumer<List<String>> header, Consumer<Member> sink) {
         ListRow l = find(publicId);
         if (l.status() != Status.READY) {
             throw new ConflictException("This list is not imported yet.");
@@ -316,8 +335,10 @@ public class ListService {
         int from = first;
         int to = last;
         jdbc.query(con -> {
-            var ps = con.prepareStatement("select seq, part_no, email, fields from list_members where list_id = ? and "
-                    + "seq between ? and ? order by seq");
+            var ps = con.prepareStatement("select seq, part_no, email, fields from list_members m where list_id = ? "
+                    + "and seq between ? and ?" + (excludeBlocked ? " and not exists (select 1 from contacts c where c.id = "
+                    + "m.contact_id and " + Blocks.blocked("c.email", l.workspaceId(), l.brandId()) + ")" : "")
+                    + " order by seq");
             ps.setFetchSize(2000);
             ps.setLong(1, l.id());
             ps.setInt(2, from);
@@ -332,6 +353,9 @@ public class ListService {
         d.put("rows", n[0]);
         if (partNo != null) {
             d.put("part", partNo);
+        }
+        if (excludeBlocked) {
+            d.put("excludeBlocked", true);
         }
         activity.record(ActivityAction.LIST_EXPORTED, Party.of(caller), Party.label(l.name()), d);
         return n[0];

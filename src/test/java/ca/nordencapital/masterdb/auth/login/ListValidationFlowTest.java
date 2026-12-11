@@ -112,6 +112,9 @@ class ListValidationFlowTest extends ValidationFlowTestBase {
                 + "row_number() over (order by c.id) + 1, 1, c.id, c.email from contacts c where c.email like 'u%'", id);
         jdbc.update("update lists set records = 60000 where id = ?", id);
         jdbc.update("update list_parts set records = 60000, last_seq = 60000 where list_id = ?", id);
+        // Rows written straight into the tables: fresh statistics, or the copy's plan depends on autovacuum timing.
+        jdbc.execute("analyze contacts");
+        jdbc.execute("analyze list_members");
 
         HttpResponse<String> started = startOn(list, null);
         assertThat(started.statusCode()).as(started.body()).isEqualTo(201);

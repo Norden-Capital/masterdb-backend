@@ -29,7 +29,8 @@ public enum Module {
     /** Mail server on a VPS: install (CREATE, EDIT = re-run), services, logs, queue (V12). */
     MTA("MTA", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
     SEGMENTS("Segments", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
-    SUPPRESSION("Suppression", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
+    /** Retired in V27 (never used; replaced by {@link #DO_NOT_EMAIL}): not grantable, kept so old names still read. */
+    SUPPRESSION("Suppression", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT), false),
     USERS("Users", EnumSet.of(VIEW, CREATE, EDIT, DELETE)),
     /** Administration: Owner only, not grantable (V23). */
     ACTIVITY_LOG("Activity log", EnumSet.of(VIEW, EXPORT), false),
@@ -41,7 +42,14 @@ public enum Module {
     /** Lists: upload (CREATE), edit details, delete, export members, validate a list (RUN, with VALIDATION:RUN) (V19). */
     LISTS("Lists", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT, RUN)),
     /** Brands of the current workspace: add (CREATE), rename, edit, archive and restore (EDIT) (V25). */
-    BRANDS("Brands", EnumSet.of(VIEW, CREATE, EDIT));
+    BRANDS("Brands", EnumSet.of(VIEW, CREATE, EDIT)),
+    /** Consent wordings (CREATE = add a version) and opt-ins on a contact (CREATE = record one) (V27). */
+    CONSENT("Consent", EnumSet.of(VIEW, CREATE)),
+    /**
+     * Do Not Email page: see (VIEW), block an address (CREATE), remove a business or brand block (DELETE),
+     * export (EXPORT). Removing a global block is the Owner's alone (V27).
+     */
+    DO_NOT_EMAIL("Do Not Email", EnumSet.of(VIEW, CREATE, DELETE, EXPORT));
 
     private final String label;
     private final Set<Action> actions;
