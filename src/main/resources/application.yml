@@ -182,6 +182,10 @@ app:
   # (they leave from its IP) to the mail servers' port 25; mail servers are
   # looked up with app.dns.resolvers. Only public MX addresses are contacted
   # (the tests allow 127.0.0.1 for the fake SMTP server).
+  # Dashboard module cards: one summary per workspace, counted at most this often (refresh=true: every 5 s).
+  dashboard:
+    cache-ttl: ${APP_DASHBOARD_CACHE_TTL:2m}
+
   validation:
     smtp-port: 25
     smtp-timeout: 20s
