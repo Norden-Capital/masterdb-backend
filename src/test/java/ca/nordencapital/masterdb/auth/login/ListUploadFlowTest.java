@@ -24,9 +24,11 @@ class ListUploadFlowTest extends ListFlowTestBase {
 
     @Test
     void chunksResumeAndARepeatedChunkChangesNothing() throws Exception {
-        StringBuilder text = new StringBuilder("email\n");
-        for (int i = 1; i <= 7000; i++) {
-            text.append("user").append(i).append("@example.invalid\n");
+        // Long rows, so the file spans three 64 KB chunks with few rows (the import runs in 3-row test chunks).
+        String filler = "x".repeat(100);
+        StringBuilder text = new StringBuilder("email,note\n");
+        for (int i = 1; i <= 1400; i++) {
+            text.append("user").append(i).append("@example.invalid,").append(filler).append('\n');
         }
         byte[] bytes = text.toString().getBytes(StandardCharsets.UTF_8);
         assertThat(bytes.length).isGreaterThan(2 * CHUNK);
@@ -53,9 +55,9 @@ class ListUploadFlowTest extends ListFlowTestBase {
         assertThat(chunk(id, bytes.length, new byte[] {1}).statusCode()).isEqualTo(409);
 
         String body = importAndWait(id, null);
-        assertThat(body).contains("\"status\":\"READY\"", "\"records\":7000", "\"totalLines\":7000", "\"invalid\":0");
+        assertThat(body).contains("\"status\":\"READY\"", "\"records\":1400", "\"totalLines\":1400", "\"invalid\":0");
         List<String> got = emails(id);
-        assertThat(got).hasSize(7000).startsWith("user1@example.invalid").endsWith("user7000@example.invalid");
+        assertThat(got).hasSize(1400).startsWith("user1@example.invalid").endsWith("user1400@example.invalid");
         assertThat(Files.exists(files.path(UUID.fromString(id)))).as("file deleted after the import").isFalse();
         assertThat(jdbc.queryForList("select action from activity_log where action like 'LIST%' order by id",
                 String.class)).containsExactly("LIST_CREATED", "LIST_UPLOADED", "LIST_IMPORT_STARTED", "LIST_IMPORTED");
@@ -109,7 +111,8 @@ class ListUploadFlowTest extends ListFlowTestBase {
         assertThat(jdbc.queryForList("select seq from list_members m join lists l on l.id = m.list_id where "
                 + "l.public_id = ?::uuid order by seq", Integer.class, on)).containsExactly(1, 2, 3, 4);
 
-        String off = upload("Off", text, ",\"removeDuplicates\":false");
+        // The same rows with Windows line ends (the very same file would be refused as already imported).
+        String off = upload("Off", text.replace("\n", "\r\n"), ",\"removeDuplicates\":false");
         assertThat(importAndWait(off, null)).contains("\"records\":6", "\"duplicates\":2", "\"duplicatesRemoved\":false",
                 "\"inOtherLists\":4");
         assertThat(emails(off)).hasSize(6);

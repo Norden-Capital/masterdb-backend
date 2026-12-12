@@ -4,7 +4,9 @@ import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.contacts.ContactLinker;
+import ca.nordencapital.masterdb.consent.ConsentSql;
 import ca.nordencapital.masterdb.contacts.ErasedEmails;
+import ca.nordencapital.masterdb.donotemail.Blocks;
 import ca.nordencapital.masterdb.lists.ListRow;
 import ca.nordencapital.masterdb.validation.engine.EmailAddress;
 import org.postgresql.PGConnection;
@@ -26,15 +28,20 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -224,6 +231,14 @@ public class ListImporter implements DisposableBean {
             long inOtherLists, long erased) {
     }
 
+    /** What the reading pass found: lines, invalid lines, valid rows (staged), and the file's SHA-256 (hex). */
+    record Read(long lines, long invalid, int valid, String sha256) {
+    }
+
+    /** Rows of the file still HELD (not released or dropped) after the check, per reason, and the clean rows. */
+    record Checked(long erased, int blocked, int noConsent, int stillHeld, int clean) {
+    }
+
     private void check(long id) {
         if (shuttingDown || cancelled.contains(id) || Thread.currentThread().isInterrupted()) {
             throw new Cancelled();
@@ -239,26 +254,44 @@ public class ListImporter implements DisposableBean {
         }
         jdbc.update("delete from list_import_rows where list_id = ?", id);
 
-        // 1. Read the file into the staging table (COPY), counting bytes for the progress.
-        long[] counts = read(l, file);
-        long totalLines = counts[0];
-        long invalid = counts[1];
-        int valid = (int) counts[2];
+        // 1. Read the file into the staging table (COPY), counting bytes for the progress and hashing it.
+        long t0 = System.nanoTime();
+        Read counts = read(l, file);
+        long readMs = (System.nanoTime() - t0) / 1_000_000;
+        long totalLines = counts.lines();
+        long invalid = counts.invalid();
+        int valid = counts.valid();
         check(id);
-        // Erased addresses (right to be forgotten) never come back.
-        long erased = 0;
-        if (Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from erased_emails)", Boolean.class))) {
-            erased = jdbc.update("delete from list_import_rows r where r.list_id = ? and " + ErasedEmails.sql("r.norm")
-                    + " in (select email_hash from erased_emails)", id);
+        // 2. The same file can't be imported twice into one workspace.
+        String sameFile = sameFile(l, counts.sha256());
+        if (sameFile != null) {
+            throw new CsvReader.CsvException(sameFile);
         }
-        long kept = valid - erased;
+        jdbc.update("update lists set file_sha256 = ? where id = ?", counts.sha256(), id);
+
+        // 3. Check every row before anything is saved: erased, blocked, no consent.
+        jdbc.update("update lists set import_phase = 'CHECKING', import_done = 0, import_total = ? where id = ?", valid,
+                id);
         jdbc.execute("analyze list_import_rows");
+        long t1 = System.nanoTime();
+        Checked checked = checkRows(l);
+        log.info("list {}: {} rows read in {} ms, checked in {} ms ({} clean, {} held, {} erased)", id, valid, readMs,
+                (System.nanoTime() - t1) / 1_000_000, checked.clean(), checked.stillHeld(), checked.erased());
+        long erased = checked.erased();
+        check(id);
+        if (l.reviewedAt() == null && checked.stillHeld() > 0) {
+            stopForReview(l, totalLines, invalid, checked);
+            return new Report(totalLines, invalid, valid, 0, 0, 0, 0, erased);
+        }
+        Integer stagedCount = jdbc.queryForObject("select count(*) from list_import_rows where list_id = ?",
+                Integer.class, id);
+        long kept = stagedCount == null ? 0 : stagedCount;
         String brandName = l.brandId() == null ? null : jdbc.query("select name from brands where id = ?",
                 (rs, n) -> rs.getString(1), l.brandId()).stream().findFirst().orElse(null);
         ContactLinker.ListRef ref = new ContactLinker.ListRef(l.id(), l.publicId(), l.name(), l.workspaceId(),
                 brandName == null ? null : l.brandId(), brandName);
 
-        // 2. Contacts and members, chunk by chunk.
+        // 4. Contacts and members, chunk by chunk.
         jdbc.update("update lists set import_phase = 'SAVING', import_done = 0, import_total = ? where id = ?", valid,
                 id);
         int split = l.splitSize();
@@ -286,10 +319,15 @@ public class ListImporter implements DisposableBean {
             });
             members += added == null ? 0 : added;
             jdbc.update("update lists set import_done = ? where id = ?", to, id);
+            if (start == 1 && to < valid) {
+                // A big import into tables whose statistics may predate it (a fresh database, or one just emptied):
+                // fresh numbers keep the next chunks on their indexes. Sampled, so cheap on any size.
+                jdbc.execute("analyze contacts, list_members, contact_events, contact_brands");
+            }
         }
         check(id);
 
-        // 3. The report, the parts, done.
+        // 5. The report, the parts, done.
         long duplicates;
         if (l.removeDuplicates()) {
             duplicates = kept - members;
@@ -315,10 +353,14 @@ public class ListImporter implements DisposableBean {
             boolean empty = finalMembers == 0;
             int n = jdbc.update("update lists set status = ?, message = ?, import_phase = null, total_lines = ?, "
                     + "invalid = ?, duplicates = ?, in_other_lists = ?, records = ?, parts = ?, imported_at = ?, "
-                    + "updated_at = ?, erased = ? where id = ? and status = 'IMPORTING'", empty ? "FAILED" : "READY",
-                    empty ? "No valid email address in the chosen column. Delete the list and try again with "
-                            + "another column." : null, totalLines, invalid, duplicates, inOtherLists, finalMembers, p,
-                    now, now, erasedFinal, id);
+                    + "updated_at = ?, erased = ?, held_blocked = ?, held_no_consent = ?, clean_rows = ? where id = ? "
+                    + "and status = 'IMPORTING'", empty && checked.stillHeld() == 0 ? "FAILED" : "READY",
+                    empty && checked.stillHeld() == 0 ? (erasedFinal > 0 && kept == 0 ? "Nothing to import: "
+                            + "every address in this file was erased (right to be forgotten)." : "No valid email "
+                            + "address in the chosen column. Delete the list and try again with another column.")
+                            : null, totalLines, invalid, duplicates,
+                    inOtherLists, finalMembers, p, now, now, erasedFinal, checked.blocked(), checked.noConsent(),
+                    checked.clean(), id);
             if (n == 0) {
                 throw new Cancelled();
             }
@@ -334,7 +376,11 @@ public class ListImporter implements DisposableBean {
             if (erasedFinal > 0) {
                 d.put("erased", erasedFinal);
             }
-            activity.recordIn(l.workspaceId(), empty ? ActivityAction.LIST_IMPORT_FAILED : ActivityAction.LIST_IMPORTED,
+            if (checked.blocked() + checked.noConsent() > 0) {
+                d.put("held", checked.stillHeld());
+            }
+            activity.recordIn(l.workspaceId(), empty && checked.stillHeld() == 0 ? ActivityAction.LIST_IMPORT_FAILED
+                    : ActivityAction.LIST_IMPORTED,
                     Party.label("MasterDB"), Party.label(l.name()), d);
             return p;
         });
@@ -344,8 +390,8 @@ public class ListImporter implements DisposableBean {
                 report.records(), parts, report.inOtherLists(), report.erased());
     }
 
-    /** Streams the file into list_import_rows; returns {lines, invalid, valid}. */
-    private long[] read(ListRow l, Path file) throws IOException, SQLException {
+    /** Streams the file into list_import_rows, hashing it on the way. */
+    private Read read(ListRow l, Path file) throws IOException, SQLException {
         long id = l.id();
         char delimiter = ListUploadService.delimiterChar(l.delimiter());
         int column = l.emailColumn() == null ? 0 : l.emailColumn();
@@ -354,7 +400,9 @@ public class ListImporter implements DisposableBean {
         long invalid = 0;
         int seq = 0;
         long lastProgress = System.nanoTime();
-        try (CountingStream counted = new CountingStream(new BufferedInputStream(Files.newInputStream(file), 1 << 16));
+        MessageDigest sha = sha256();
+        try (CountingStream counted = new CountingStream(new DigestInputStream(new BufferedInputStream(
+                Files.newInputStream(file), 1 << 16), sha));
                 CsvReader reader = new CsvReader(new InputStreamReader(counted, StandardCharsets.UTF_8.newDecoder()
                         .onMalformedInput(CodingErrorAction.REPLACE)
                         .onUnmappableCharacter(CodingErrorAction.REPLACE)), delimiter, MAX_RECORD_CHARS);
@@ -410,8 +458,119 @@ public class ListImporter implements DisposableBean {
                 }
             }
             jdbc.update("update lists set import_done = import_total where id = ?", id);
+            // The reader may stop at the last record: hash what is left of the file too.
+            counted.transferTo(OutputStream.nullOutputStream());
         }
-        return new long[] {lines, invalid, seq};
+        return new Read(lines, invalid, seq, HexFormat.of().formatHex(sha.digest()));
+    }
+
+    static MessageDigest sha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * The refusal when this workspace already has a list made from the same file (any list not FAILED, this one
+     * aside), else null.
+     */
+    String sameFile(ListRow l, String sha256) {
+        List<String> found = jdbc.query("select name, coalesce(imported_at, created_at) as at from lists where "
+                + "workspace_id = ? and file_sha256 = ? and id <> ? and status <> 'FAILED' order by id limit 1",
+                (rs, n) -> "This file was already imported into this business as \u201c" + rs.getString(1)
+                        + "\u201d (" + rs.getTimestamp(2).toInstant().toString().substring(0, 10) + "). The same file "
+                        + "can't be imported twice.", l.workspaceId(), sha256, l.id());
+        return found.isEmpty() ? null : found.getFirst();
+    }
+
+    /**
+     * Checks every staged row: erased addresses are dropped and only counted
+     * (never stored); addresses on Do Not Email for the list's brand are held
+     * as BLOCKED; when the brand requires consent, addresses without valid
+     * consent for it are held as NO_CONSENT. Held rows go to list_held_rows
+     * (decisions of an earlier check are kept: a released row stays released,
+     * a still-held row that is clean now is no longer held) and leave the
+     * staging table unless released. Set-based: a million rows are a few
+     * statements.
+     */
+    Checked checkRows(ListRow l) {
+        long id = l.id();
+        Timestamp now = Timestamp.from(clock.instant());
+        long erased = 0;
+        if (Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from erased_emails)", Boolean.class))) {
+            erased = jdbc.update("delete from list_import_rows r where r.list_id = ? and " + ErasedEmails.sql("r.norm")
+                    + " in (select email_hash from erased_emails)", id);
+        }
+        jdbc.update("update list_import_rows set hold = null where list_id = ? and hold is not null", id);
+        if (Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from suppressions s where "
+                + Blocks.appliesTo("s", l.workspaceId(), l.brandId()) + ")", Boolean.class))) {
+            jdbc.update("update list_import_rows r set hold = 'BLOCKED' where r.list_id = ? and r.norm in (select "
+                    + "s.email from suppressions s where " + Blocks.appliesTo("s", l.workspaceId(), l.brandId())
+                    + ")", id);
+        }
+        boolean consentRequired = l.brandId() != null && Boolean.TRUE.equals(jdbc.queryForObject(
+                "select consent_required from brands where id = ?", Boolean.class, l.brandId()));
+        if (consentRequired) {
+            jdbc.update("update list_import_rows r set hold = 'NO_CONSENT' where r.list_id = ? and r.hold is null and "
+                    + "not " + ConsentSql.valid("r.norm", l.workspaceId(), l.brandId()), id, now);
+        }
+        long erasedCount = erased;
+        return tx.execute(s -> {
+            // Rows still held from an earlier check that are clean now are no longer held.
+            jdbc.update("delete from list_held_rows h using list_import_rows r where h.list_id = ? and h.status = "
+                    + "'HELD' and r.list_id = h.list_id and r.seq = h.seq and r.hold is null", id);
+            jdbc.update("update list_held_rows h set reason = r.hold from list_import_rows r where h.list_id = ? and "
+                    + "h.status = 'HELD' and r.list_id = h.list_id and r.seq = h.seq and r.hold is not null and "
+                    + "h.reason <> r.hold", id);
+            jdbc.update("insert into list_held_rows (list_id, seq, email, norm, domain, fields, reason, held_at) select "
+                    + "list_id, seq, email, norm, domain, fields, hold, ? from list_import_rows where list_id = ? and "
+                    + "hold is not null on conflict (list_id, seq) do nothing", now, id);
+            jdbc.update("delete from list_import_rows r using list_held_rows h where r.list_id = ? and h.list_id = "
+                    + "r.list_id and h.seq = r.seq and h.status <> 'RELEASED'", id);
+            int[] held = {0, 0, 0};
+            jdbc.query("select reason, count(*), count(*) filter (where status = 'HELD') from list_held_rows where "
+                    + "list_id = ? group by reason", rs -> {
+                        if ("BLOCKED".equals(rs.getString(1))) {
+                            held[0] = rs.getInt(2);
+                        } else {
+                            held[1] = rs.getInt(2);
+                        }
+                        held[2] += rs.getInt(3);
+                    }, id);
+            Integer clean = jdbc.queryForObject("select count(*) from list_import_rows r where r.list_id = ? and not "
+                    + "exists (select 1 from list_held_rows h where h.list_id = r.list_id and h.seq = r.seq)",
+                    Integer.class, id);
+            return new Checked(erasedCount, held[0], held[1], held[2], clean == null ? 0 : clean);
+        });
+    }
+
+    /** Rows are held and nobody reviewed the import yet: wait in REVIEW (the file stays for the commit). */
+    private void stopForReview(ListRow l, long totalLines, long invalid, Checked c) {
+        tx.executeWithoutResult(s -> {
+            Timestamp now = Timestamp.from(clock.instant());
+            int n = jdbc.update("update lists set status = 'REVIEW', import_phase = null, message = null, total_lines = "
+                    + "?, invalid = ?, erased = ?, held_blocked = ?, held_no_consent = ?, clean_rows = ?, updated_at = ? "
+                    + "where id = ? and status = 'IMPORTING'", totalLines, invalid, c.erased(), c.blocked(),
+                    c.noConsent(), c.clean(), now, l.id());
+            if (n == 0) {
+                throw new Cancelled();
+            }
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("list", l.publicId().toString());
+            d.put("lines", totalLines);
+            d.put("clean", c.clean());
+            d.put("blocked", c.blocked());
+            d.put("noConsent", c.noConsent());
+            if (c.erased() > 0) {
+                d.put("erased", c.erased());
+            }
+            activity.recordIn(l.workspaceId(), ActivityAction.LIST_IMPORT_HELD, Party.label("MasterDB"),
+                    Party.label(l.name()), d);
+        });
+        jdbc.update("delete from list_import_rows where list_id = ?", l.id());
+        log.info("list {}: {} rows held, waiting for review", l.id(), c.stillHeld());
     }
 
     /** The row's cells for the jsonb column: at most 200, each at most 1,000 characters, no NUL characters. */

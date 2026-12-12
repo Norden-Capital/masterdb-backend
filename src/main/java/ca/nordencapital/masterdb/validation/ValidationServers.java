@@ -42,6 +42,11 @@ public class ValidationServers {
         return s;
     }
 
+    /** Every server ready to validate now (the nightly re-check uses them all). */
+    public List<Server> allReady() {
+        return servers.all().stream().filter(s -> notReady(s) == null).toList();
+    }
+
     public static Identity identity(Server s) {
         return new Identity(s.item().heloHost(), s.item().mailFrom());
     }

@@ -20,7 +20,8 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
         String importPhase, long importDone, long importTotal, long totalLines, long invalid, long duplicates,
         long inOtherLists, int records, int parts, Instant importStartedAt, Instant importedAt,
         Map<String, Integer> validationCounts, Instant validatedAt, UUID actorPublicId, String actorLabel,
-        Instant createdAt, Instant updatedAt, long workspaceId, Long brandId, long erased) {
+        Instant createdAt, Instant updatedAt, long workspaceId, Long brandId, long erased, String fileSha256,
+        Instant reviewedAt, String reviewedBy, int heldBlocked, int heldNoConsent, int cleanRows) {
 
     /** Where the file came from. */
     public enum Source { FILE, DRIVE }
@@ -28,13 +29,20 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
     /**
      * UPLOADING (chunks from the PC) or DOWNLOADING (from Drive) → MAPPING (the
      * user confirms the email column) → QUEUED → IMPORTING → READY; or FAILED.
+     * When the check holds rows (blocked, no consent), IMPORTING stops in REVIEW
+     * until the user commits: then QUEUED → IMPORTING → READY.
      */
     public enum Status {
-        UPLOADING, DOWNLOADING, MAPPING, QUEUED, IMPORTING, READY, FAILED;
+        UPLOADING, DOWNLOADING, MAPPING, QUEUED, IMPORTING, REVIEW, READY, FAILED;
 
         /** The background still works on it (nothing to validate yet, the file is still needed). */
         public boolean busy() {
             return this == DOWNLOADING || this == QUEUED || this == IMPORTING;
+        }
+
+        /** The file was read and checked: there is an import report (REVIEW: not committed yet). */
+        public boolean checked() {
+            return this == REVIEW || this == READY;
         }
     }
 
@@ -56,7 +64,9 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
                 counts(rs.getString("validation_counts")), ts(rs.getTimestamp("validated_at")),
                 rs.getObject("actor_public_id", UUID.class), rs.getString("actor_label"),
                 ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")), rs.getLong("workspace_id"),
-                (Long) rs.getObject("brand_id"), rs.getLong("erased"));
+                (Long) rs.getObject("brand_id"), rs.getLong("erased"), rs.getString("file_sha256"),
+                ts(rs.getTimestamp("reviewed_at")), rs.getString("reviewed_by"), rs.getInt("held_blocked"),
+                rs.getInt("held_no_consent"), rs.getInt("clean_rows"));
     }
 
     /** A jsonb array of strings (NULL stays null). */

@@ -41,9 +41,10 @@ public class BrandController {
     }
 
     public record BrandBody(@Size(max = 200) String name, @Size(max = 300) String domain,
-            @Size(max = 300) String sendingDomain, @Size(max = 64) String timeZone, @Size(max = 5) String language) {
+            @Size(max = 300) String sendingDomain, @Size(max = 64) String timeZone, @Size(max = 5) String language,
+            Boolean consentRequired) {
         BrandRequest request() {
-            return new BrandRequest(name, domain, sendingDomain, timeZone, language);
+            return new BrandRequest(name, domain, sendingDomain, timeZone, language, consentRequired);
         }
     }
 
@@ -71,7 +72,8 @@ public class BrandController {
 
     @Operation(summary = "Add a brand", description = "`name` (required, once per workspace), `domain` and "
             + "`sendingDomain` (optional, each used by one brand at most across all workspaces), `timeZone` (IANA, "
-            + "default America/Toronto), `language` en|fr (default en). 201.")
+            + "default America/Toronto), `language` en|fr (default en), `consentRequired` (default false: when true, imports "
+            + "into this brand hold the rows without valid consent). 201.")
     @RequiresPermission(module = Module.BRANDS, action = Action.CREATE)
     @PostMapping
     public ResponseEntity<BrandView> create(@AuthenticationPrincipal AuthPrincipal caller,
@@ -80,7 +82,7 @@ public class BrandController {
     }
 
     @Operation(summary = "Edit a brand", description = "Rename, domains, time zone, language (the whole brand: a "
-            + "blank domain clears it).")
+            + "blank domain clears it). `consentRequired` left out = unchanged.")
     @RequiresPermission(module = Module.BRANDS, action = Action.EDIT)
     @PutMapping("/{id}")
     public BrandView update(@AuthenticationPrincipal AuthPrincipal caller, @PathVariable UUID id,

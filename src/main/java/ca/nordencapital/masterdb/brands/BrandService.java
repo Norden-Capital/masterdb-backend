@@ -53,7 +53,7 @@ public class BrandService {
 
     /** One row of {@code brands} (internal ids never leave the API). */
     public record BrandRow(long id, UUID publicId, long workspaceId, String name, String domain, String sendingDomain,
-            String timeZone, String language, Instant archivedAt, Instant createdAt) {
+            String timeZone, String language, Instant archivedAt, Instant createdAt, boolean consentRequired) {
         public boolean archived() {
             return archivedAt != null;
         }
@@ -62,18 +62,28 @@ public class BrandService {
     static final RowMapper<BrandRow> MAPPER = (rs, n) -> new BrandRow(rs.getLong("id"),
             rs.getObject("public_id", UUID.class), rs.getLong("workspace_id"), rs.getString("name"),
             rs.getString("domain"), rs.getString("sending_domain"), rs.getString("time_zone"),
-            rs.getString("language"), ts(rs.getTimestamp("archived_at")), ts(rs.getTimestamp("created_at")));
+            rs.getString("language"), ts(rs.getTimestamp("archived_at")), ts(rs.getTimestamp("created_at")),
+            rs.getBoolean("consent_required"));
 
-    /** A brand as the API shows it, with how many contacts and lists use it. */
+    /**
+     * A brand as the API shows it, with how many contacts and lists use it.
+     * {@code consentRequired}: imports hold the rows without valid consent for this brand.
+     */
     public record BrandView(UUID publicId, String name, String domain, String sendingDomain, String timeZone,
-            String language, boolean archived, Instant archivedAt, long contacts, long lists, Instant createdAt) {
+            String language, boolean archived, Instant archivedAt, long contacts, long lists, Instant createdAt,
+            boolean consentRequired) {
     }
 
     /** Just enough to pick a brand (any user working in the workspace). */
     public record BrandOption(UUID publicId, String name, boolean archived) {
     }
 
-    public record BrandRequest(String name, String domain, String sendingDomain, String timeZone, String language) {
+    /** {@code consentRequired} null = off for a new brand, unchanged on an edit. */
+    public record BrandRequest(String name, String domain, String sendingDomain, String timeZone, String language,
+            Boolean consentRequired) {
+        public BrandRequest(String name, String domain, String sendingDomain, String timeZone, String language) {
+            this(name, domain, sendingDomain, timeZone, language, null);
+        }
     }
 
     /** 409 {@code BRAND_ARCHIVED}: an archived brand can't take new lists or contacts. */
@@ -143,13 +153,17 @@ public class BrandService {
         long workspace = CurrentWorkspace.id();
         Clean c = clean(req, null, workspace);
         Timestamp now = Timestamp.from(clock.instant());
+        boolean consent = Boolean.TRUE.equals(req.consentRequired());
         UUID publicId = jdbc.queryForObject("insert into brands (workspace_id, name, domain, sending_domain, time_zone, "
-                + "language, created_at, updated_at) values (?,?,?,?,?,?,?,?) returning public_id", UUID.class,
-                workspace, c.name, c.domain, c.sendingDomain, c.timeZone, c.language, now, now);
+                + "language, consent_required, created_at, updated_at) values (?,?,?,?,?,?,?,?,?) returning public_id",
+                UUID.class, workspace, c.name, c.domain, c.sendingDomain, c.timeZone, c.language, consent, now, now);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("brand", String.valueOf(publicId));
         if (c.domain != null) {
             d.put("domain", c.domain);
+        }
+        if (consent) {
+            d.put("consentRequired", true);
         }
         activity.record(ActivityAction.BRAND_CREATED, Party.of(caller), Party.label(c.name), d);
         return get(publicId);
@@ -159,9 +173,10 @@ public class BrandService {
     public BrandView update(AuthPrincipal caller, UUID publicId, BrandRequest req) {
         BrandRow b = find(publicId);
         Clean c = clean(req, b, b.workspaceId());
+        boolean consent = req.consentRequired() == null ? b.consentRequired() : req.consentRequired();
         jdbc.update("update brands set name = ?, domain = ?, sending_domain = ?, time_zone = ?, language = ?, "
-                + "updated_at = ? where id = ?", c.name, c.domain, c.sendingDomain, c.timeZone, c.language,
-                Timestamp.from(clock.instant()), b.id());
+                + "consent_required = ?, updated_at = ? where id = ?", c.name, c.domain, c.sendingDomain, c.timeZone,
+                c.language, consent, Timestamp.from(clock.instant()), b.id());
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("brand", publicId.toString());
         changed(d, "name", b.name(), c.name);
@@ -169,6 +184,9 @@ public class BrandService {
         changed(d, "sendingDomain", b.sendingDomain(), c.sendingDomain);
         changed(d, "timeZone", b.timeZone(), c.timeZone);
         changed(d, "language", b.language(), c.language);
+        if (consent != b.consentRequired()) {
+            d.put("consentRequired", b.consentRequired() + " → " + consent);
+        }
         if (d.size() > 1) {
             activity.record(ActivityAction.BRAND_UPDATED, Party.of(caller), Party.label(c.name), d);
         }
@@ -281,7 +299,7 @@ public class BrandService {
 
     private static BrandView view(BrandRow b, long contacts, long lists) {
         return new BrandView(b.publicId(), b.name(), b.domain(), b.sendingDomain(), b.timeZone(), b.language(),
-                b.archived(), b.archivedAt(), contacts, lists, b.createdAt());
+                b.archived(), b.archivedAt(), contacts, lists, b.createdAt(), b.consentRequired());
     }
 
     private static Instant ts(Timestamp t) {

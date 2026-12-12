@@ -106,5 +106,16 @@ public enum ActivityAction {
     /** A completed validation job blocked its hard bounces globally (details: job, blocked). */
     DNE_VALIDATION_BLOCKS,
     /** The Do Not Email page exported as CSV (details: rows). */
-    DNE_EXPORTED
+    DNE_EXPORTED,
+    /** An import held rows and waits for review (details: list, clean, blocked, noConsent, erased). */
+    LIST_IMPORT_HELD,
+    /** A reviewed import was committed (details: list, clean, released, held). */
+    LIST_IMPORT_COMMITTED,
+    /** Held rows of an import released (imported after all) or dropped (details: list, reason, rows, note). */
+    LIST_ROWS_RELEASED,
+    LIST_ROWS_DROPPED,
+    /** Settings of the nightly re-check changed (details: enabled, dailyCap). */
+    VALIDATION_RECHECK_CHANGED,
+    /** The nightly re-check queued stale addresses in a job (details: job, addresses). */
+    VALIDATION_RECHECK_STARTED
 }

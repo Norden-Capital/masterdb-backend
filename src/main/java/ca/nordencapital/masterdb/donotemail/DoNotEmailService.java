@@ -402,12 +402,14 @@ public class DoNotEmailService {
         if (added.isEmpty()) {
             return 0;
         }
+        // The "once" check reads the job's earlier entries into a hashed set (none on a first run), never a per-row
+        // anti-join that stale statistics could turn into a scan of the whole timeline per address.
         jdbc.update("insert into contact_events (contact_id, type, details, ref_id, actor_label, occurred_at) select "
                 + "c.id, 'BLOCKED', jsonb_build_object('scope', 'GLOBAL', 'reason', 'HARD_BOUNCE', 'source', "
                 + "'VALIDATION', 'jobName', ?::text), ?, 'MasterDB', s.created_at from suppressions s join contacts c on "
                 + "c.email = s.email where s.ref_id = ? and s.source = 'VALIDATION' and s.removed_at is null and "
-                + "not exists (select 1 from contact_events e where e.contact_id = c.id and e.ref_id = s.ref_id and "
-                + "e.type = 'BLOCKED')", jobName, ref, ref);
+                + "c.id not in (select e.contact_id from contact_events e where e.ref_id = ? and e.type = 'BLOCKED')",
+                jobName, ref, ref, ref);
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("job", ref.toString());
         d.put("blocked", added.size());

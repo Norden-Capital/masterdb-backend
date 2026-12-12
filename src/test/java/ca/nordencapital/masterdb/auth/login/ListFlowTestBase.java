@@ -50,6 +50,8 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         jdbc.update("update validation_jobs set status = 'STOPPED'");
         jdbc.update("delete from validation_jobs");
         jdbc.update("delete from list_import_rows");
+        jdbc.update("update validation_recheck set enabled = false, daily_cap = 500, last_run_at = null, "
+                + "last_queued = null, last_message = null where id = 1");
         // Consent history refuses row deletes (V27 trigger); TRUNCATE skips row triggers.
         jdbc.update("truncate consent_records, consent_wordings, suppressions");
         jdbc.update("delete from lists");
@@ -153,12 +155,13 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
     }
 
     /**
-     * Polls the list until its body contains one of the texts (120 s at most: the 7,000-row import runs in 3-row
-     * chunks, 2,334 transactions, and takes 11–50 s depending on what earlier tests left in the database; a
-     * passing test returns as soon as the text shows).
+     * Polls the list until its body contains one of the texts (30 s at most; a passing test returns as soon as the
+     * text shows). Imports here run in 3-row test chunks, one transaction each, so keep test files to a few
+     * thousand rows: with so many tiny chunks the planner's statistics lag behind the growing tables and each
+     * chunk may scan them, which made a 7,000-row file take 9 to 50 s depending on when autovacuum ran.
      */
     String waitFor(String id, String... texts) throws Exception {
-        Instant end = Instant.now().plus(Duration.ofSeconds(120));
+        Instant end = Instant.now().plus(Duration.ofSeconds(30));
         String body = get("/api/v1/lists/" + id).body();
         while (Arrays.stream(texts).noneMatch(body::contains) && Instant.now().isBefore(end)) {
             Thread.sleep(50);

@@ -61,17 +61,29 @@ public class ContactLinker implements DisposableBean {
      * Members {@code fromSeq..toSeq} of the list were just imported: an
      * "added to list" entry each (once per contact and list), and, when the
      * list has a brand, the brand link.
+     *
+     * <p>The "once" check never depends on the planner's statistics: while the
+     * list has no entry yet (a first import) there is nothing to check, and
+     * otherwise the list's existing entries are read once into a hashed set.
+     * (A per-row anti-join planned on stale statistics scanned the whole
+     * timeline table for every member: quadratic on a first big import.)
      */
     public void imported(ListRef l, int fromSeq, int toSeq, Timestamp now) {
         Map<String, Object> d = new LinkedHashMap<>();
         d.put("list", l.publicId().toString());
         d.put("listName", l.name());
-        jdbc.update("insert into contact_events (contact_id, workspace_id, brand_id, type, details, ref_id, "
+        boolean any = Boolean.TRUE.equals(jdbc.queryForObject("select exists (select 1 from contact_events where "
+                + "ref_id = ? and type = 'ADDED_TO_LIST')", Boolean.class, l.publicId()));
+        String sql = "insert into contact_events (contact_id, workspace_id, brand_id, type, details, ref_id, "
                 + "occurred_at) select d.contact_id, ?, ?::bigint, 'ADDED_TO_LIST', ?::jsonb, ?, ? from (select distinct "
-                + "contact_id from list_members where list_id = ? and seq between ? and ?) d where not exists (select 1 "
-                + "from contact_events e where e.ref_id = ? and e.contact_id = d.contact_id and e.type = "
-                + "'ADDED_TO_LIST')", l.workspaceId(), l.brandId(), json(d), l.publicId(), now, l.id(), fromSeq, toSeq,
-                l.publicId());
+                + "contact_id from list_members where list_id = ? and seq between ? and ?) d";
+        if (any) {
+            jdbc.update(sql + " where d.contact_id not in (select e.contact_id from contact_events e where e.ref_id = ? "
+                    + "and e.type = 'ADDED_TO_LIST')", l.workspaceId(), l.brandId(), json(d), l.publicId(), now, l.id(),
+                    fromSeq, toSeq, l.publicId());
+        } else {
+            jdbc.update(sql, l.workspaceId(), l.brandId(), json(d), l.publicId(), now, l.id(), fromSeq, toSeq);
+        }
         if (l.brandId() != null) {
             link(l, fromSeq, toSeq, now, null);
         }
@@ -132,12 +144,26 @@ public class ContactLinker implements DisposableBean {
                 + "validation_job_emails e join validation_jobs j on j.id = e.job_id left join list_members m on m.id = "
                 + "e.member_id join contacts c on c.id = coalesce(m.contact_id, (select x.id from contacts x where "
                 + "x.email = lower(e.email))) where e.job_id = ? and e.category is not null", jobId);
+        freshen(jobId);
         try {
             doNotEmail.fromValidationJob(jobId);
         } catch (RuntimeException e) {
             log.warn("validation job {}: hard bounces not blocked: {}", jobId, e.toString());
         }
         return written;
+    }
+
+    /**
+     * The job's conclusive results become the contacts' latest validation
+     * (validated_at, validation_category), unless a contact already has a
+     * newer one. UNKNOWN is not a result: it leaves the one before.
+     */
+    public int freshen(long jobId) {
+        return jdbc.update("update contacts c set validated_at = x.checked_at, validation_category = x.category from "
+                + "(select distinct on (lower(e.email)) lower(e.email) as email, coalesce(e.checked_at, now()) as "
+                + "checked_at, e.category from validation_job_emails e where e.job_id = ? and e.category is not null "
+                + "and e.category <> 'UNKNOWN' order by lower(e.email), e.checked_at desc nulls last, e.id desc) x where "
+                + "c.email = x.email and (c.validated_at is null or c.validated_at <= x.checked_at)", jobId);
     }
 
     @Override

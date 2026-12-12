@@ -14,6 +14,7 @@ import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.error.ErrorCode;
 import ca.nordencapital.masterdb.web.error.NotFoundException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.validation.Freshness;
 import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
@@ -60,9 +61,11 @@ public class ContactService {
     private final ActivityLog activity;
     private final Clock clock;
     private final DoNotEmailService doNotEmail;
+    private final Freshness freshness;
 
     public ContactService(JdbcTemplate jdbc, BrandService brands, ActivityLog activity, Clock clock,
-            DoNotEmailService doNotEmail) {
+            DoNotEmailService doNotEmail, Freshness freshness) {
+        this.freshness = freshness;
         this.jdbc = jdbc;
         this.brands = brands;
         this.activity = activity;
@@ -73,20 +76,25 @@ public class ContactService {
     // ---- views -------------------------------------------------------------------
 
     record ContactRow(long id, UUID publicId, String email, String domain, String firstName, String lastName,
-            String phone, Instant createdAt, Instant updatedAt) {
+            String phone, Instant createdAt, Instant updatedAt, Instant validatedAt, String validationCategory) {
     }
 
     static final RowMapper<ContactRow> MAPPER = (rs, n) -> new ContactRow(rs.getLong("id"),
             rs.getObject("public_id", UUID.class), rs.getString("email"), rs.getString("domain"),
             rs.getString("first_name"), rs.getString("last_name"), rs.getString("phone"),
-            ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")));
+            ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")), ts(rs.getTimestamp("validated_at")),
+            rs.getString("validation_category"));
 
     public record BrandRef(UUID publicId, String name) {
     }
 
-    /** A row of the Contacts table: only this workspace's brands; {@code blocks}: active Do Not Email blocks seen here. */
+    /**
+     * A row of the Contacts table: only this workspace's brands; {@code blocks}: active Do Not Email blocks seen
+     * here; {@code freshness}: FRESH (validated less than 6 months ago), STALE or NEVER.
+     */
     public record ContactSummary(UUID publicId, String email, String domain, String firstName, String lastName,
-            List<BrandRef> brands, Instant firstSeenAt, Instant createdAt, List<ActiveBlock> blocks) {
+            List<BrandRef> brands, Instant firstSeenAt, Instant createdAt, List<ActiveBlock> blocks,
+            Freshness.State freshness, Instant validatedAt, String validationCategory) {
     }
 
     /** A brand the contact belongs to, with where/when that brand first got it. */
@@ -102,15 +110,22 @@ public class ContactService {
 
     public record ContactDetail(UUID publicId, String email, String domain, String firstName, String lastName,
             String phone, Instant createdAt, Instant updatedAt, List<BrandLink> brands, List<ListLink> lists,
-            LatestValidation validation, List<ActiveBlock> blocks) {
+            LatestValidation validation, List<ActiveBlock> blocks, Freshness.State freshness, Instant validatedAt,
+            String validationCategory) {
     }
 
     public record TimelineEntry(long id, ContactEventType type, Instant occurredAt, BrandRef brand,
             Map<String, Object> details, String actor, boolean shared) {
     }
 
-    /** {@code blocked}: ANY (an active block seen here), GLOBAL, BUSINESS (this business or one of its brands), NONE. */
-    public record Filter(String q, UUID brand, String domain, String source, String blocked) {
+    /**
+     * {@code blocked}: ANY (an active block seen here), GLOBAL, BUSINESS (this business or one of its brands), NONE.
+     * {@code freshness}: FRESH, STALE or NEVER.
+     */
+    public record Filter(String q, UUID brand, String domain, String source, String blocked, String freshness) {
+        public Filter(String q, UUID brand, String domain, String source, String blocked) {
+            this(q, brand, domain, source, blocked, null);
+        }
     }
 
     public record CreateRequest(String email, UUID brandId, String firstName, String lastName, String phone) {
@@ -183,6 +198,17 @@ public class ContactService {
                 default -> throw BadRequestException.validation("blocked", "must be ANY, GLOBAL, BUSINESS or NONE");
             }
         }
+        if (f.freshness() != null && !f.freshness().isBlank()) {
+            switch (f.freshness().trim().toUpperCase(Locale.ROOT)) {
+                case "FRESH" -> where.append(" and c.validated_at >= ?");
+                case "STALE" -> where.append(" and c.validated_at < ?");
+                case "NEVER" -> where.append(" and c.validated_at is null");
+                default -> throw BadRequestException.validation("freshness", "must be FRESH, STALE or NEVER");
+            }
+            if (!"NEVER".equalsIgnoreCase(f.freshness().trim())) {
+                args.add(freshness.cutoffTs());
+            }
+        }
         Long total = jdbc.queryForObject("select count(*) from contacts c" + where, Long.class, args.toArray());
         StringBuilder order = new StringBuilder(" order by ");
         for (Sort.Order o : pageable.getSort()) {
@@ -207,7 +233,8 @@ public class ContactService {
             ContactRow c = (ContactRow) r[0];
             return new ContactSummary(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(),
                     brandsOf.getOrDefault(c.id(), List.of()), (Instant) r[1], c.createdAt(),
-                    blocksOf.getOrDefault(c.email(), List.of()));
+                    blocksOf.getOrDefault(c.email(), List.of()), freshness.of(c.validatedAt()), c.validatedAt(),
+                    c.validationCategory());
         }).toList();
         long count = total == null ? 0 : total;
         int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
@@ -252,7 +279,8 @@ public class ContactService {
                 ts(rs.getTimestamp(2)), rs.getString(3)), c.id(), workspace).stream().findFirst().orElse(null);
         return new ContactDetail(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(), c.phone(),
                 c.createdAt(), c.updatedAt(), links, lists, validation,
-                doNotEmail.active(List.of(c.email()), workspace).getOrDefault(c.email(), List.of()));
+                doNotEmail.active(List.of(c.email()), workspace).getOrDefault(c.email(), List.of()),
+                freshness.of(c.validatedAt()), c.validatedAt(), c.validationCategory());
     }
 
     /** Newest first: this workspace's entries and those about the shared record. */
@@ -477,6 +505,9 @@ public class ContactService {
         jdbc.update("update activity_log set target_label = 'Erased contact' where lower(target_label) = ? and action "
                 + "in ('DNE_BLOCKED', 'DNE_UNBLOCKED')", c.email());
         int blocks = jdbc.update("delete from suppressions where email = ?", c.email());
+        // Rows an import held name the address too (an import in progress drops it at its next check).
+        int held = jdbc.update("delete from list_held_rows where norm = ?", c.email());
+        jdbc.update("delete from list_import_rows where norm = ?", c.email());
         int consents = jdbc.update("delete from consent_records where contact_id = ?", c.id());
         int brandLinks = jdbc.update("delete from contact_brands where contact_id = ?", c.id());
         jdbc.update("delete from contacts where id = ?", c.id());
@@ -488,6 +519,9 @@ public class ContactService {
         d.put("singleChecks", checks);
         d.put("blocks", blocks);
         d.put("consents", consents);
+        if (held > 0) {
+            d.put("heldImportRows", held);
+        }
         activity.record(ActivityAction.CONTACT_ERASED, Party.of(caller), Party.label("Erased contact"), d);
     }
 

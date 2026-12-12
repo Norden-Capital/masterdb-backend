@@ -75,6 +75,7 @@ public class ListUploadService implements ListHooks {
     private final TransactionTemplate tx;
     private final long chunkMax;
     private final Duration uploadExpiry;
+    private final Duration reviewExpiry;
     private final Map<UUID, Object> locks = new ConcurrentHashMap<>();
     private final BrandService brands;
 
@@ -82,7 +83,9 @@ public class ListUploadService implements ListHooks {
             DriveDownloader drive, UploadFinish finish, ActivityLog activity, Clock clock,
             PlatformTransactionManager transactions,
             @Value("${app.lists.chunk-max:4MB}") DataSize chunkMax,
-            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry, BrandService brands) {
+            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry, BrandService brands,
+            @Value("${app.lists.review-expiry:14d}") Duration reviewExpiry) {
+        this.reviewExpiry = reviewExpiry;
         this.brands = brands;
         this.jdbc = jdbc;
         this.lists = lists;
@@ -209,7 +212,7 @@ public class ListUploadService implements ListHooks {
             ListRow l = lists.find(publicId);
             if (l.status() != Status.UPLOADING) {
                 throw new ConflictException(l.status() == Status.MAPPING || l.status().busy()
-                        || l.status() == Status.READY ? "This file is already uploaded."
+                        || l.status().checked() ? "This file is already uploaded."
                         : "This list is not waiting for a file.");
             }
             long received = l.received();
@@ -328,17 +331,24 @@ public class ListUploadService implements ListHooks {
         locks.remove(list.publicId());
     }
 
-    /** Uploads nobody finished, and column choices nobody made, expire (their files are deleted). */
+    /**
+     * Uploads nobody finished, column choices nobody made, and reviews nobody
+     * committed expire (their files are deleted).
+     */
     @Scheduled(cron = "${app.lists.cleanup-cron:0 20 * * * *}", zone = "UTC")
     public void expire() {
         Instant now = clock.instant();
         List<ListRow> stale = jdbc.query("select * from lists where (status = 'UPLOADING' and updated_at < ?) or "
-                + "(status = 'MAPPING' and updated_at < ?)", ListRow.MAPPER,
-                Timestamp.from(now.minus(uploadExpiry)), Timestamp.from(now.minus(uploadExpiry.multipliedBy(3))));
+                + "(status = 'MAPPING' and updated_at < ?) or (status = 'REVIEW' and updated_at < ?)", ListRow.MAPPER,
+                Timestamp.from(now.minus(uploadExpiry)), Timestamp.from(now.minus(uploadExpiry.multipliedBy(3))),
+                Timestamp.from(now.minus(reviewExpiry)));
         for (ListRow l : stale) {
             jdbc.update("update lists set status = 'FAILED', message = ?, updated_at = ? where id = ? and status = ?",
-                    l.status() == Status.UPLOADING ? "The upload was not finished in time. Add the list again."
-                            : "The email column was never chosen. Add the list again.",
+                    switch (l.status()) {
+                        case UPLOADING -> "The upload was not finished in time. Add the list again.";
+                        case REVIEW -> "The review was never committed. Add the list again.";
+                        default -> "The email column was never chosen. Add the list again.";
+                    },
                     Timestamp.from(now), l.id(), l.status().name());
             files.delete(l.publicId());
             log.info("list {} expired in {}", l.publicId(), l.status());

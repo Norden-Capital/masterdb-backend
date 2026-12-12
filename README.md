@@ -793,6 +793,72 @@ complaints, unsubscribe links); `Blocks.appliesTo / blocked(...)` give the SQL c
 "blocked for this brand" for segments, the audience builder and consent-checked imports, which
 apply the consent rule above.
 
+#### Consent-checked imports (V28)
+
+Every row of a file is checked **before anything is saved** (`ListImporter.checkRows`, set-based):
+
+| Row | What happens |
+| --- | --- |
+| erased address (right to be forgotten) | never imported, never stored: only counted (`erased`) |
+| on Do Not Email for the list's brand (global, business, or that brand) | **held** as `BLOCKED` |
+| no valid consent for the list's brand, when the brand has `consentRequired` (`ConsentSql.valid`, same rule as the contact's consent) | **held** as `NO_CONSENT` |
+| anything else | clean |
+
+Brands get `consentRequired` (default false; `POST/PUT /api/v1/brands`). A list without a brand
+only holds global and business blocks. When rows are held the import stops in status **REVIEW**
+(new `CHECKING` progress phase before it): nothing is saved, the file stays, the held rows go to
+`list_held_rows` (seq, address, cells, reason, `HELD | RELEASED | DROPPED`, who, when, note). A file
+with no held row imports straight through, as before. The commit reads and checks the file once
+more (a block added meanwhile is still held), imports the clean rows and the released ones; rows
+left held stay held and can be decided later from the ready list (a released row is then added
+after the list's last member). Releasing never lifts a block. A review never committed expires
+after `app.lists.review-expiry` (14 days). The list's brand can't change in REVIEW. Erasing a
+contact deletes its held rows.
+
+**Same file twice:** the importer hashes the file while reading it (`lists.file_sha256`); a file
+already imported into the same workspace (any list not FAILED) fails with "This file was already
+imported into this business as “…” (date). The same file can't be imported twice." Another
+workspace, a changed file, or the same file after the first list was deleted is fine.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/lists/{id}` → `list.review {totalLines, invalid, clean, erased, holds:[{reason, held, released, dropped}], reviewedAt, reviewedBy}` (REVIEW, or READY with held/erased rows) | LISTS:VIEW |
+| `GET /api/v1/lists/{id}/held` (`reason`, `status`, `q`) → `{seq, email, reason, status, heldAt, decidedAt, decidedBy, note, memberSeq}` | IMPORT_REVIEW:VIEW |
+| `POST /api/v1/lists/{id}/held/release` `{reason?, seqs?, note}` → `{rows, list}` (note required; ≤ 1,000 seqs) | IMPORT_REVIEW:EDIT |
+| `POST /api/v1/lists/{id}/held/drop` `{reason?, seqs?, note}` → `{rows, list}` | IMPORT_REVIEW:EDIT |
+| `POST /api/v1/lists/{id}/commit` → the list (QUEUED); 409 unless REVIEW | LISTS:CREATE |
+
+Permission `IMPORT_REVIEW` (VIEW, EDIT) is granted per Admin by the Owner. Activity:
+`LIST_IMPORT_HELD`, `LIST_IMPORT_COMMITTED`, `LIST_ROWS_RELEASED`, `LIST_ROWS_DROPPED`.
+
+**Import speed:** the "added to list" timeline entries no longer use a per-row anti-join (on
+stale statistics it scanned the whole `contact_events` table for each member: quadratic on a first
+big import); after the first chunk of a big import the touched tables are analyzed. Locally, a
+200,000-row file against 100,000 blocks and 100,000 opt-ins: read + check 6 s, commit (read, check,
+save 100,000 members) 27 s.
+
+#### Validation freshness (V29)
+
+A validation result stays good for **6 months** (`app.validation.fresh-months`).
+`contacts.validated_at` / `validation_category` hold the newest conclusive result of a completed
+job (UNKNOWN keeps the one before; filled from existing jobs by V29). Contacts carry `freshness`
+FRESH | STALE | NEVER (`GET /api/v1/contacts?freshness=` filters); a list's page carries
+`list.freshness {fresh, stale, never}` (members, counted live; not on the lists table).
+
+**Nightly re-check** (`RecheckService`, 01:30 UTC, `app.validation.recheck-cron`): OFF by default.
+When on, stale addresses that are in a READY list (oldest first, not blocked for every brand, not
+already in a running re-check) go into one normal bulk job per workspace (source `RECHECK`, actor
+MasterDB) on every ready server: our own SMTP checker only, the normal pacing and pauses. At most
+`dailyCap` addresses per UTC day over all workspaces. A completed re-check job updates freshness
+and blocks its hard bounces globally like any bulk job.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/validation/recheck` → `{enabled, dailyCap, freshMonths, queuedToday, staleInLists, lastRunAt, lastQueued, lastMessage, updatedAt, updatedBy}` | VALIDATION:VIEW |
+| `PUT /api/v1/validation/recheck` `{enabled?, dailyCap?}` (1 to 50,000) | SETTINGS:EDIT |
+
+Activity: `VALIDATION_RECHECK_CHANGED`, `VALIDATION_RECHECK_STARTED`.
+
 #### Dashboard (M2.4)
 
 `GET /api/v1/dashboard/summary` (DASHBOARD:VIEW): counted from the database at the call,

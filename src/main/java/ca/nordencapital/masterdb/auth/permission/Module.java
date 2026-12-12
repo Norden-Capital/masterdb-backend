@@ -49,7 +49,12 @@ public enum Module {
      * Do Not Email page: see (VIEW), block an address (CREATE), remove a business or brand block (DELETE),
      * export (EXPORT). Removing a global block is the Owner's alone (V27).
      */
-    DO_NOT_EMAIL("Do Not Email", EnumSet.of(VIEW, CREATE, DELETE, EXPORT));
+    DO_NOT_EMAIL("Do Not Email", EnumSet.of(VIEW, CREATE, DELETE, EXPORT)),
+    /**
+     * Rows an import held (blocked, no consent): see them with their addresses (VIEW), release or drop them with a
+     * note (EDIT) (V28). Committing a reviewed import is LISTS:CREATE.
+     */
+    IMPORT_REVIEW("Import review", EnumSet.of(VIEW, EDIT));
 
     private final String label;
     private final Set<Action> actions;

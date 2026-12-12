@@ -69,14 +69,15 @@ public class ContactController {
     @Operation(summary = "Contacts", description = "Contacts linked to a brand of the current workspace, newest "
             + "first. `q` searches the address and the name; `brand` (brand public id), `source` LIST_IMPORT|MANUAL "
             + "(how a brand of this workspace got it), `domain` (exact), `blocked` ANY|GLOBAL|BUSINESS|NONE (Do Not "
-            + "Email). Each row has its active `blocks` seen here. Sort: email, domain, name, createdAt, firstSeenAt.")
+            + "Email), `freshness` FRESH|STALE|NEVER (validation less than 6 months old, older, never). Each row has its "
+            + "active `blocks` seen here and its `freshness`. Sort: email, domain, name, createdAt, firstSeenAt.")
     @RequiresPermission(module = Module.CONTACTS, action = Action.VIEW)
     @GetMapping
     public PageResponse<ContactSummary> list(@RequestParam(required = false) String q,
             @RequestParam(required = false) UUID brand, @RequestParam(required = false) String source,
             @RequestParam(required = false) String domain, @RequestParam(required = false) String blocked,
-            @ParameterObject PageParams params) {
-        return contacts.page(new Filter(q, brand, domain, source, blocked),
+            @RequestParam(required = false) String freshness, @ParameterObject PageParams params) {
+        return contacts.page(new Filter(q, brand, domain, source, blocked, freshness),
                 params.toPageable(ContactService.SORT_COLUMNS.keySet(), Sort.unsorted()));
     }
 

@@ -67,6 +67,19 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
         return id;
     }
 
+    /** Imports a file whose blocked rows are held, releases them, commits; returns the READY list. */
+    String importReleasingBlocks(String name, String brand, int blocked, String... emails) throws Exception {
+        String id = upload(name, String.join("\n", emails) + "\n", ",\"brandId\":\"" + brand + "\"");
+        assertThat(post("/api/v1/lists/" + id + "/import", null).statusCode()).isEqualTo(200);
+        assertThat(waitFor(id, "\"status\":\"REVIEW\"", "\"status\":\"READY\"", "\"status\":\"FAILED\""))
+                .contains("\"status\":\"REVIEW\"", "{\"reason\":\"BLOCKED\",\"held\":" + blocked + ",");
+        assertThat(post("/api/v1/lists/" + id + "/held/release", "{\"reason\":\"BLOCKED\",\"note\":\"Keep them "
+                + "listed\"}").body()).contains("\"rows\":" + blocked);
+        assertThat(post("/api/v1/lists/" + id + "/commit", null).statusCode()).isEqualTo(200);
+        assertThat(waitFor(id, "\"status\":\"READY\"", "\"status\":\"FAILED\"")).contains("\"status\":\"READY\"");
+        return id;
+    }
+
     // ---- consent ---------------------------------------------------------------------
 
     @Test
@@ -330,8 +343,10 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
         block(owner, "{\"email\":\"jo@list.test\",\"scope\":\"BRAND\",\"brandId\":\"" + easy
                 + "\",\"reason\":\"UNSUBSCRIBE\",\"note\":\"u\"}");
 
-        // The blocked addresses are imported (the contact stays, with its block) but shown as blocked.
-        String list = importList("Leads", quick, "hal@list.test", "Ivy@List.test", "jo@list.test", "kai@list.test");
+        // The blocked addresses are held by the import; released, they are imported (the contact stays, with its
+        // block) but shown as blocked.
+        String list = importReleasingBlocks("Leads", quick, 2, "hal@list.test", "Ivy@List.test", "jo@list.test",
+                "kai@list.test");
         String detail = get("/api/v1/lists/" + list).body();
         assertThat(detail).contains("\"imported\":4", "\"blocked\":2", "\"usable\":2");
         String members = get("/api/v1/lists/" + list + "/emails").body();
@@ -349,7 +364,8 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
                 "Ivy@list.test");
 
         // A list in the same business with another brand: only the global block applies there... and Easy's own.
-        String other = importList("Easy leads", easy, "hal@list.test", "ivy@list.test", "jo@list.test");
+        String other = importReleasingBlocks("Easy leads", easy, 2, "hal@list.test", "ivy@list.test",
+                "jo@list.test");
         assertThat(get("/api/v1/lists/" + other).body()).contains("\"blocked\":2", "\"usable\":1");
     }
 

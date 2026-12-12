@@ -15,6 +15,7 @@ import ca.nordencapital.masterdb.web.error.BadRequestException;
 import ca.nordencapital.masterdb.web.error.ConflictException;
 import ca.nordencapital.masterdb.web.error.NotFoundException;
 import ca.nordencapital.masterdb.web.paging.PageResponse;
+import ca.nordencapital.masterdb.validation.Freshness;
 import ca.nordencapital.masterdb.workspace.CurrentWorkspace;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.domain.Pageable;
@@ -58,9 +59,12 @@ public class ListService {
     private final BrandService brands;
     private final ContactLinker linker;
     private final DoNotEmailService doNotEmail;
+    private final Freshness freshness;
 
     public ListService(JdbcTemplate jdbc, ActivityLog activity, Clock clock, PlatformTransactionManager transactions,
-            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker, DoNotEmailService doNotEmail) {
+            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker, DoNotEmailService doNotEmail,
+            Freshness freshness) {
+        this.freshness = freshness;
         this.jdbc = jdbc;
         this.activity = activity;
         this.clock = clock;
@@ -104,7 +108,25 @@ public class ListService {
     public record ListView(UUID publicId, String name, String esp, String country, String vertical,
             boolean removeDuplicates, int splitSize, Source source, String sourceName, Status status, String message,
             int records, int parts, Upload upload, Progress progress, Report report, Mapping mapping,
-            Validation validation, String createdBy, Instant createdAt, Instant importedAt, BrandRef brand) {
+            Validation validation, String createdBy, Instant createdAt, Instant importedAt, BrandRef brand,
+            Review review, FreshnessCounts freshness) {
+    }
+
+    /** Held rows of one reason: still held, released (imported after all), dropped. */
+    public record HoldCount(String reason, int held, int released, int dropped) {
+    }
+
+    /**
+     * The import check (consent-checked imports): lines, invalid lines, clean rows (imported or to import),
+     * erased addresses (held for good, never stored), held rows per reason with their decisions; who committed
+     * the review and when (null while it waits in REVIEW, or when nothing was held).
+     */
+    public record Review(long totalLines, long invalid, int clean, long erased, List<HoldCount> holds,
+            Instant reviewedAt, String reviewedBy) {
+    }
+
+    /** Members whose address was validated less than 6 months ago (fresh), longer ago (stale), or never. */
+    public record FreshnessCounts(long fresh, long stale, long never) {
     }
 
     public record PartView(UUID publicId, int partNo, int records, int firstSeq, int lastSeq,
@@ -165,7 +187,7 @@ public class ListService {
         args.add(pageable.getPageSize());
         args.add(pageable.getOffset());
         List<ListView> items = jdbc.query("select l.* from lists l" + where + order + " limit ? offset ?",
-                ListRow.MAPPER, args.toArray()).stream().map(this::view).toList();
+                ListRow.MAPPER, args.toArray()).stream().map(l -> view(l, false)).toList();
         long count = total == null ? 0 : total;
         int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
         return new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), count, pages);
@@ -213,11 +235,18 @@ public class ListService {
                 (rs, n) -> new PartView(rs.getObject("public_id", UUID.class), rs.getInt("part_no"),
                         rs.getInt("records"), rs.getInt("first_seq"), rs.getInt("last_seq"),
                         running(l.id(), rs.getInt("part_no"))), l.id());
-        return new Detail(view(l), parts);
+        return new Detail(view(l, true), parts);
     }
 
     public ListView view(ListRow l) {
+        return view(l, false);
+    }
+
+    /** {@code withFreshness}: count fresh / stale / never-checked members (one list's page, not the table). */
+    public ListView view(ListRow l, boolean withFreshness) {
         boolean imported = l.status() == Status.READY;
+        Review review = review(l);
+        FreshnessCounts fresh = imported && withFreshness ? freshness(l) : null;
         long blocked = imported ? doNotEmail.blockedInList(l) : 0;
         Report report = l.importedAt() == null && !imported ? null : new Report(l.totalLines(), l.records(),
                 l.invalid(), l.duplicates(), l.removeDuplicates(), l.inOtherLists(), l.erased(), blocked,
@@ -233,7 +262,42 @@ public class ListService {
         return new ListView(l.publicId(), l.name(), l.esp(), l.country(), l.vertical(), l.removeDuplicates(),
                 l.splitSize(), l.source(), l.sourceName(), l.status(), l.message(), l.records(), l.parts(),
                 new Upload(l.fileSize(), l.received()), progress, report, mapping, validation, l.actorLabel(),
-                l.createdAt(), l.importedAt(), brand(l.brandId()));
+                l.createdAt(), l.importedAt(), brand(l.brandId()), review, fresh);
+    }
+
+    /** The review of the import check: in REVIEW, and on a ready list whose check held or skipped rows. */
+    private Review review(ListRow l) {
+        boolean anyHeld = l.heldBlocked() + l.heldNoConsent() > 0;
+        if (l.status() != Status.REVIEW && !(l.status() == Status.READY && (anyHeld || l.erased() > 0))) {
+            return null;
+        }
+        List<HoldCount> holds = new ArrayList<>();
+        if (anyHeld) {
+            Map<String, int[]> by = new LinkedHashMap<>();
+            by.put("BLOCKED", new int[3]);
+            by.put("NO_CONSENT", new int[3]);
+            jdbc.query("select reason, status, count(*) from list_held_rows where list_id = ? group by reason, status",
+                    rs -> {
+                        int[] c = by.computeIfAbsent(rs.getString(1), k -> new int[3]);
+                        int i = switch (rs.getString(2)) {
+                            case "HELD" -> 0;
+                            case "RELEASED" -> 1;
+                            default -> 2;
+                        };
+                        c[i] = rs.getInt(3);
+                    }, l.id());
+            by.forEach((reason, c) -> holds.add(new HoldCount(reason, c[0], c[1], c[2])));
+        }
+        return new Review(l.totalLines(), l.invalid(), l.cleanRows(), l.erased(), holds, l.reviewedAt(),
+                l.reviewedBy());
+    }
+
+    /** Fresh / stale / never-checked members of a ready list (live, from contacts.validated_at). */
+    private FreshnessCounts freshness(ListRow l) {
+        return jdbc.queryForObject("select count(*) filter (where c.validated_at >= ?), count(*) filter (where "
+                + "c.validated_at < ?), count(*) filter (where c.validated_at is null) from list_members m join "
+                + "contacts c on c.id = m.contact_id where m.list_id = ?", (rs, n) -> new FreshnessCounts(
+                rs.getLong(1), rs.getLong(2), rs.getLong(3)), freshness.cutoffTs(), freshness.cutoffTs(), l.id());
     }
 
     private BrandRef brand(Long brandId) {
@@ -397,6 +461,10 @@ public class ListService {
         BrandRow b = brands.usable("brandId", brandId);
         if (l.status().busy()) {
             throw new ConflictException("This list is being imported. Set its brand once the import is done.");
+        }
+        if (l.status() == Status.REVIEW) {
+            throw new ConflictException("This import waits for review (its rows were checked for this brand). "
+                    + "Commit it first, or delete it and add it again with the other brand.");
         }
         if (b.id() == (l.brandId() == null ? -1 : l.brandId())) {
             return view(l);
