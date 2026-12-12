@@ -513,7 +513,7 @@ public class ListImporter implements DisposableBean {
                 + "suppressions s where s.email = r.norm and " + Blocks.appliesToBrandExpr("s", ws, "r.brand_id") + ")",
                 id);
         jdbc.update("update list_import_rows r set hold = 'NO_CONSENT' from brands b where r.list_id = ? and r.hold "
-                + "is null and b.id = r.brand_id and b.consent_required and not (r.contact->>'consent' = 'YES' and "
+                + "is null and b.id = r.brand_id and b.consent_required and not (coalesce(r.contact->>'consent', '') = 'YES' and "
                 + "coalesce(r.contact->>'proof', '') <> '' and exists (select 1 from consent_wordings w where "
                 + "w.brand_id = r.brand_id)) and not " + ConsentSql.valid("r.norm", ws, "r.brand_id"), id, now);
         return tx.execute(s -> {

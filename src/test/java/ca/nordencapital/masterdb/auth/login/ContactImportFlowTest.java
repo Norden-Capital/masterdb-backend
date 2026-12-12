@@ -151,6 +151,18 @@ class ContactImportFlowTest extends ListFlowTestBase {
     }
 
     @Test
+    void anEmptyOptInIsHeldEvenWithADefaultConsentProof() throws Exception {
+        String quick = brand("Quick Loans", true);
+        wording(quick);
+        String id = uploadImport(owner, "proof.csv", "email,opt-in\nyes@held.test,yes\nempty@held.test,\nno@held.test,no\n");
+        assertThat(mapImport(owner, id, "{\"hasHeader\":true,\"columns\":{\"EMAIL\":0,\"CONSENT\":1},\"defaultBrandId\":\""
+                + quick + "\",\"defaultProof\":\"Expo form\"}")).contains("\"ready\":1,",
+                "{\"reason\":\"NO_CONSENT\",\"held\":2,");
+        assertThat(get("/api/v1/contacts/imports/" + id + "/held").body()).contains("empty@held.test", "no@held.test")
+                .doesNotContain("yes@held.test");
+    }
+
+    @Test
     void aRowWithoutConsentImportedAnywayAfterTheImportIsWrittenAtOnce() throws Exception {
         String quick = brand("Quick Loans", true);
         String id = uploadImport(owner, "late.csv", "p@held.test\nq@held.test\n");
