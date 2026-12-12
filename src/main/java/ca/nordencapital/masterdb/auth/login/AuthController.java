@@ -3,6 +3,7 @@ package ca.nordencapital.masterdb.auth.login;
 import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
+import ca.nordencapital.masterdb.auth.preferences.UiPreferences;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.auth.session.SessionCookie;
 import ca.nordencapital.masterdb.auth.session.SessionService;
@@ -194,7 +195,8 @@ public class AuthController {
      * several, with {@code workspace} (the one used last) preselected.
      */
     public record UserSummary(UUID publicId, String email, String fullName, boolean isOwner,
-            List<String> permissions, WorkspaceItem workspace, List<WorkspaceItem> workspaces) {
+            List<String> permissions, WorkspaceItem workspace, List<WorkspaceItem> workspaces,
+            UiPreferences preferences) {
     }
 
     public record WorkspaceItem(UUID publicId, String name) {

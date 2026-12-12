@@ -1,5 +1,7 @@
 package ca.nordencapital.masterdb.auth.account;
 
+import ca.nordencapital.masterdb.auth.preferences.PreferencesService;
+import ca.nordencapital.masterdb.auth.preferences.UiPreferences;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
 import ca.nordencapital.masterdb.auth.session.SessionCookie;
 import ca.nordencapital.masterdb.auth.session.SessionService.SessionView;
@@ -15,9 +17,12 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import tools.jackson.databind.JsonNode;
 
 import java.util.List;
 import java.util.UUID;
@@ -30,10 +35,15 @@ public class AccountController {
 
     private final AccountService account;
     private final SessionCookie cookie;
+    private final PreferencesService preferences;
+    private final SignInActivity signIns;
 
-    public AccountController(AccountService account, SessionCookie cookie) {
+    public AccountController(AccountService account, SessionCookie cookie, PreferencesService preferences,
+            SignInActivity signIns) {
         this.account = account;
         this.cookie = cookie;
+        this.preferences = preferences;
+        this.signIns = signIns;
     }
 
     public record PasswordRequest(@NotBlank @Size(max = 1024) String currentPassword,
@@ -107,5 +117,30 @@ public class AccountController {
     public RecoveryCodesResponse regenerate(@AuthenticationPrincipal AuthPrincipal me,
             @Valid @RequestBody CodeRequest body) {
         return new RecoveryCodesResponse(account.regenerateRecoveryCodes(me, body.code()));
+    }
+
+    @Operation(summary = "My look (Settings > General)", description = "Saved values merged over the defaults. "
+            + "Mine only: it changes nobody else's screen.")
+    @GetMapping("/preferences")
+    public UiPreferences preferences(@AuthenticationPrincipal AuthPrincipal me) {
+        return preferences.of(me.userId());
+    }
+
+    @Operation(summary = "Save my look", description = "The full object with an allowed value for every field and "
+            + "version 1; unknown keys are refused (400 VALIDATION_FAILED, one entry per field). `customAccents` "
+            + "may be left out (the saved list stays). Returns what was saved.")
+    @PutMapping("/preferences")
+    public UiPreferences savePreferences(@AuthenticationPrincipal AuthPrincipal me,
+            @RequestBody(required = false) JsonNode body) {
+        return preferences.save(me.userId(), body);
+    }
+
+    @Operation(summary = "My sign-ins per day", description = "from/to: days YYYY-MM-DD in America/Toronto, both "
+            + "included, at most 366 days (default: this year). Only days with something are listed; ok = "
+            + "sign-ins, failed = wrong password or code and tries while locked. `last` = the latest sign-in ever.")
+    @GetMapping("/sign-ins")
+    public SignInActivity.Response signIns(@AuthenticationPrincipal AuthPrincipal me,
+            @RequestParam(required = false) String from, @RequestParam(required = false) String to) {
+        return signIns.of(me.userId(), me.userPublicId(), from, to);
     }
 }

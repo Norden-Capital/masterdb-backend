@@ -139,7 +139,7 @@ Security, stateless, with our own session cookie.
 | `POST /api/v1/auth/2fa/setup` | `md_preauth` (setup step) | 200 `{secret, otpauthUri, issuer, account}`: the QR code's content (`otpauth://totp/MasterDB:<email>?...`). Again = a new secret |
 | `POST /api/v1/auth/2fa/setup/confirm` `{code}` | `md_preauth` (setup step) | the first code from the app → 200 `{"state":"AUTHENTICATED","user":{...},"recoveryCodes":[10 codes]}` + `md_session`. The codes are shown **this once** |
 | `POST /api/v1/auth/logout` | session | 204, the session is revoked and the cookie deleted (`Max-Age=0`) |
-| `GET /api/v1/auth/me` | session | 200 `{publicId,email,fullName,isOwner,permissions,workspace,workspaces}`: `workspace` = the one this sign-in works in (left out when none), `workspaces` = every one the user may use (see "Workspaces") |
+| `GET /api/v1/auth/me` | session | 200 `{publicId,email,fullName,isOwner,permissions,workspace,workspaces,preferences}`: `workspace` = the one this sign-in works in (left out when none), `workspaces` = every one the user may use (see "Workspaces") |
 
 **Everything else needs a session (fail closed)**, except `GET /api/v1/status`,
 `/actuator/health`, the API docs paths (404 unless docs are on) and `/error`. So an
@@ -1054,6 +1054,8 @@ A count over 1 s is logged at INFO with the time per part. Benchmark (`Dashboard
 | `POST /api/v1/account/password` `{currentPassword, newPassword}` | signed in | 400 `CURRENT_PASSWORD_INCORRECT` (counts towards the lock); success ends every other session |
 | `GET /api/v1/account/sessions` · `DELETE /api/v1/account/sessions/{sid}` · `POST /api/v1/account/sessions/revoke-others` · `POST /api/v1/account/logout-everywhere` | signed in | own sessions (`current` marks this one) |
 | `GET /api/v1/account/2fa` · `POST /api/v1/account/2fa/recovery-codes` `{code}` | signed in | status; new codes after a current code |
+| `GET /api/v1/account/preferences` · `PUT /api/v1/account/preferences` (full object, `version` 1) | signed in | the user's own look (Settings › General): theme, template, accent, customAccents (≤8), shape, font, textSize, density and 6 on/off switches. Per user, never workspace-wide; `'{}'` in `users.preferences` = defaults; a bad or unknown value → 400 `VALIDATION_FAILED`, one entry per field; `customAccents` left out keeps the saved list. Also in `/auth/me` as `preferences` |
+| `GET /api/v1/account/sign-ins?from=YYYY-MM-DD&to=YYYY-MM-DD` | signed in | own sign-ins per day (America/Toronto, ≤366 days, default this year) from the activity log: `days[{date,ok,failed}]`, `totals`, `last{at,userAgent,ip}`, `joinedAt` |
 
 Rules no permission lifts: **the Owner is never the target** of an admin action (403);
 **nobody acts on their own account** through `/users` (409); **a non-owner can only grant or
