@@ -54,6 +54,8 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
                 + "last_queued = null, last_message = null where id = 1");
         // Consent history refuses row deletes (V27 trigger); TRUNCATE skips row triggers.
         jdbc.update("truncate consent_records, consent_wordings, suppressions");
+        jdbc.update("truncate audience_export_members, audience_exports, sending_rules, segment_versions, segments, "
+                + "contact_tags, tags");
         jdbc.update("delete from lists");
         jdbc.update("delete from contacts");
         jdbc.update("delete from erased_emails");

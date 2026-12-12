@@ -859,6 +859,103 @@ and blocks its hard bounces globally like any bulk job.
 
 Activity: `VALIDATION_RECHECK_CHANGED`, `VALIDATION_RECHECK_STARTED`.
 
+#### Tags (module 8, V30)
+
+A workspace's own labels on its contacts. Only registered tags can be used (an unknown tag id is a
+400). `contact_tags (tag_id, contact_id, workspace_id)`; tagging and untagging go on the contact's
+timeline (`TAGGED` / `UNTAGGED`, details `tag` = the name then, `via` SINGLE | BULK). Contacts list
+rows and the contact detail carry `tags` (this workspace's only); `GET /api/v1/contacts?tag=` filters.
+A merge keeps the tags of both; erasure deletes them.
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/tags` → `[{publicId, name, description, contacts, createdAt, updatedAt}]` | TAGS:VIEW |
+| `GET /api/v1/tags/options` → `[{publicId, name}]` | anyone in the workspace |
+| `POST /api/v1/tags` `{name, description?}` → 201; 409 for a name already used | TAGS:CREATE |
+| `PUT /api/v1/tags/{id}` `{name, description?}` (rename; contacts keep it) | TAGS:EDIT |
+| `DELETE /api/v1/tags/{id}` → 204 (off every contact); 409 `TAG_IN_USE` while a live segment's current version uses it | TAGS:DELETE |
+| `POST /api/v1/contacts/{id}/tags` `{tagId}` / `DELETE /api/v1/contacts/{id}/tags/{tagId}` → the contact's tags | TAGS:EDIT |
+| `POST /api/v1/contacts/tags/bulk` `{tagId, action: ADD\|REMOVE, contactIds?: [≤1000] \| filter?: {q, brand, source, domain, blocked, freshness, tag}}` → `{tag, action, changed}` | TAGS:EDIT |
+
+Bulk = one statement (`insert … select` + one timeline row per contact that changed, in the same
+statement); a change of 10,000+ rows runs `ANALYZE contact_tags`. Activity: `TAG_CREATED`,
+`TAG_RENAMED`, `TAG_DELETED`, `CONTACTS_TAGGED`, `CONTACTS_UNTAGGED` (counts, no addresses for bulk).
+
+#### Segments (module 9, V31)
+
+Saved filters on the workspace's contacts. `segments` (name, current version; "delete" archives)
++ `segment_versions` (the filter as JSON, never updated: trigger). Saving a changed filter adds the
+next version; the same filter again adds none. `matched` = count when saved.
+
+Definition (all optional; AND between fields, OR inside one): `brands`, `tags`, `withoutTags`,
+`lists` (public ids), `firstSource` LIST_IMPORT | MANUAL, `domains`, `freshness` FRESH | STALE |
+NEVER, `validation` VALID | CATCH_ALL | BOUNCE | SOFT_BOUNCE | REJECT | NONE, `consent` VALID |
+NOT_VALID and `doNotEmail` BLOCKED | NOT_BLOCKED (both judged for `brands`, or every brand of the
+workspace). Always only contacts linked to a brand of the workspace. Unknown ids are a 400 when
+saving; in an old version a deleted tag or list matches nobody ("has") or is ignored ("hasn't").
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/segments` → `[{publicId, name, description, version, matched, updatedAt}]` | SEGMENTS:VIEW |
+| `GET /api/v1/segments/options` → `[{publicId, name, version}]` | anyone in the workspace |
+| `POST /api/v1/segments/preview` `{definition}` → `{count, sample: [5 masked a***@domain]}` (live, not saved) | SEGMENTS:VIEW |
+| `GET /api/v1/segments/{id}` → current `definition`, `names` (id → name, null = deleted), `versions[]` | SEGMENTS:VIEW |
+| `GET /api/v1/segments/{id}/count` · `GET /api/v1/segments/{id}/versions/{n}` | SEGMENTS:VIEW |
+| `POST /api/v1/segments` `{name, description?, definition}` → 201 (v1) · `PUT /api/v1/segments/{id}` (new version if the filter changed) | SEGMENTS:CREATE / EDIT |
+| `DELETE /api/v1/segments/{id}` → 204 (archived; exports keep naming its versions) | SEGMENTS:DELETE |
+
+Activity: `SEGMENT_CREATED`, `SEGMENT_UPDATED` (version, matched), `SEGMENT_ARCHIVED`.
+
+#### Sending rules (module 10, V32)
+
+Who may be in an audience. One rule set per business (`brand_id` NULL) and optionally per brand;
+every change is a new row (`version` 1, 2, …; never updated: trigger). In force for a brand: its
+newest row unless `inherit`, else the business's newest, else the defaults (consent where required,
+fresh 6 months, no conclusive result out, catch-all in, no cap).
+
+Always applied, not stored, nobody can turn them off: erased, Do Not Email (global, business,
+brand), an invalid last result (BOUNCE, SOFT_BOUNCE, REJECT), valid consent for a brand marked
+`consentRequired`. Adjustable: `requireConsent` (every brand), `requireFresh` + `freshMonths`
+(1–24), `excludeUnknown` (no conclusive result), `excludeCatchAll`, `maxEmailsPerWeek` (1–50,
+**stored only** for the future sending software; nothing sends).
+
+| Call | Permission |
+| --- | --- |
+| `GET /api/v1/sending-rules` → `{business?, businessEffective, brands: [{brand, own?, effective: {from: BRAND\|BUSINESS\|DEFAULT, rules}}], always}` | SENDING_RULES:VIEW |
+| `GET /api/v1/sending-rules/history?brand=` → versions newest first | SENDING_RULES:VIEW |
+| `PUT /api/v1/sending-rules` `{brandId?, inherit?, requireConsent?, requireFresh?, freshMonths?, excludeUnknown?, excludeCatchAll?, maxEmailsPerWeek? (0 = none), note?}` (omitted = value in force) → overview | SENDING_RULES:EDIT (Owner always; grantable) |
+
+Activity: `SENDING_RULES_CHANGED` (brand, version, before, after, note).
+
+#### Audience builder (module 11, V33)
+
+A brand + segments to include (any of) and exclude (none of) → the rules in force applied in a
+fixed order, each removing from what is left: `ERASED`, `BLOCKED`, `INVALID`, `NO_CONSENT`,
+`NOT_FRESH`, `UNKNOWN`, `CATCH_ALL`. **No sending, no connection to Acelle or any outside
+service**: the result is a CSV. The request has no switch to skip a rule.
+
+| Call | Permission |
+| --- | --- |
+| `POST /api/v1/audiences/preview` `{brandId, include: [≥1], exclude: []}` → `{brand, include, exclude (with versions), matched, steps: [{rule, label, applied, removed, remaining}], eligible, rules, brandConsentRequired}` | AUDIENCES:VIEW |
+| `POST /api/v1/audiences/exports` (same body) → 201 export | AUDIENCES:EXPORT |
+| `GET /api/v1/audiences/exports` (newest 100) · `GET /api/v1/audiences/exports/{id}` → `{…counts, rules, createdBy, expiresAt, available, downloads}` | AUDIENCES:VIEW |
+| `GET /api/v1/audiences/exports/{id}/download` → `text/csv` `email,first_name,last_name` (BOM, cells defused); 410 `EXPORT_EXPIRED` after the download time | AUDIENCES:EXPORT |
+
+An export keeps only contact ids (`audience_export_members`, cascade on erasure; moved on merge)
+for **7 days** (`app.audiences.keep-days`); an hourly job (`app.audiences.purge-cron`) purges them
+after, the record and counts stay. A download re-checks Do Not Email, so a block added since is
+respected. Activity: `AUDIENCE_EXPORTED` (brand, segment versions, rules, counts; never an
+address), `AUDIENCE_DOWNLOADED` (rows).
+
+**Performance.** Counts, bulk tagging and exports are single set-based statements (EXISTS / IN
+over indexed keys, the consent and block sets joined whole). They run with
+`SET LOCAL enable_nestloop = off` (`SegmentSql.setBased`): right after a bulk insert the planner's
+statistics are stale and it picked a loop per contact (audience preview 618 s on 100,000
+contacts); with hash/merge joins only it stays linear whatever the statistics. Measured
+(`AudienceScaleTest`, embedded PG on a PC, stale statistics, `-Daudience.scale=400000`): 400,000
+contacts → audience preview 4.0 s, export 7.9 s, CSV download 1.5 s, bulk tag of 216,000 contacts
+18 s; 100,000 → preview 0.9 s, export 1.5 s.
+
 #### Dashboard (M2.4)
 
 `GET /api/v1/dashboard/summary` (DASHBOARD:VIEW): counted from the database at the call,

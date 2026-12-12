@@ -74,6 +74,10 @@ public enum ErrorCode {
     CONTACT_ERASED,
     /** Brands: an archived brand can't be used for new lists or contacts. */
     BRAND_ARCHIVED,
+    /** Tags: a segment's current version uses this tag; {@code detail} names the segments. */
+    TAG_IN_USE,
+    /** Audience Builder: the export's download time is over (its rows were purged); build it again. */
+    EXPORT_EXPIRED,
     METHOD_NOT_ALLOWED,
     NOT_ACCEPTABLE,
     CONFLICT,

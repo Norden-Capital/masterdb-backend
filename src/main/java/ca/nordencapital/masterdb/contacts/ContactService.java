@@ -88,13 +88,17 @@ public class ContactService {
     public record BrandRef(UUID publicId, String name) {
     }
 
+    /** A tag of this workspace on the contact (V30). */
+    public record TagRef(UUID publicId, String name) {
+    }
+
     /**
      * A row of the Contacts table: only this workspace's brands; {@code blocks}: active Do Not Email blocks seen
      * here; {@code freshness}: FRESH (validated less than 6 months ago), STALE or NEVER.
      */
     public record ContactSummary(UUID publicId, String email, String domain, String firstName, String lastName,
             List<BrandRef> brands, Instant firstSeenAt, Instant createdAt, List<ActiveBlock> blocks,
-            Freshness.State freshness, Instant validatedAt, String validationCategory) {
+            Freshness.State freshness, Instant validatedAt, String validationCategory, List<TagRef> tags) {
     }
 
     /** A brand the contact belongs to, with where/when that brand first got it. */
@@ -111,7 +115,7 @@ public class ContactService {
     public record ContactDetail(UUID publicId, String email, String domain, String firstName, String lastName,
             String phone, Instant createdAt, Instant updatedAt, List<BrandLink> brands, List<ListLink> lists,
             LatestValidation validation, List<ActiveBlock> blocks, Freshness.State freshness, Instant validatedAt,
-            String validationCategory) {
+            String validationCategory, List<TagRef> tags) {
     }
 
     public record TimelineEntry(long id, ContactEventType type, Instant occurredAt, BrandRef brand,
@@ -122,9 +126,14 @@ public class ContactService {
      * {@code blocked}: ANY (an active block seen here), GLOBAL, BUSINESS (this business or one of its brands), NONE.
      * {@code freshness}: FRESH, STALE or NEVER.
      */
-    public record Filter(String q, UUID brand, String domain, String source, String blocked, String freshness) {
+    public record Filter(String q, UUID brand, String domain, String source, String blocked, String freshness,
+            UUID tag) {
         public Filter(String q, UUID brand, String domain, String source, String blocked) {
-            this(q, brand, domain, source, blocked, null);
+            this(q, brand, domain, source, blocked, null, null);
+        }
+
+        public Filter(String q, UUID brand, String domain, String source, String blocked, String freshness) {
+            this(q, brand, domain, source, blocked, freshness, null);
         }
     }
 
@@ -159,6 +168,47 @@ public class ContactService {
     public PageResponse<ContactSummary> page(Filter f, Pageable pageable) {
         long workspace = CurrentWorkspace.id();
         List<Object> args = new ArrayList<>();
+        String where = where(f, workspace, args);
+        Long total = jdbc.queryForObject("select count(*) from contacts c" + where, Long.class, args.toArray());
+        StringBuilder order = new StringBuilder(" order by ");
+        for (Sort.Order o : pageable.getSort()) {
+            order.append(SORT_COLUMNS.get(o.getProperty())).append(o.isAscending() ? " asc" : " desc")
+                    .append(" nulls last, ");
+        }
+        order.append("c.created_at desc, c.id desc");
+        List<Object> all = new ArrayList<>();
+        all.add(workspace);
+        all.addAll(args);
+        all.add(pageable.getPageSize());
+        all.add(pageable.getOffset());
+        List<Object[]> rows = jdbc.query("select c.*, (select min(x.first_seen_at) from contact_brands x where "
+                + "x.contact_id = c.id and x.workspace_id = ?) as first_seen from contacts c" + where + order
+                + " limit ? offset ?", (rs, n) -> new Object[] {MAPPER.mapRow(rs, n),
+                ts(rs.getTimestamp("first_seen"))}, all.toArray());
+        Map<Long, List<BrandRef>> brandsOf = brandRefs(rows.stream().map(r -> ((ContactRow) r[0]).id()).toList(),
+                workspace);
+        Map<String, List<ActiveBlock>> blocksOf = doNotEmail.active(rows.stream().map(r -> ((ContactRow) r[0])
+                .email()).toList(), workspace);
+        Map<Long, List<TagRef>> tagsOf = tagRefs(rows.stream().map(r -> ((ContactRow) r[0]).id()).toList(),
+                workspace);
+        List<ContactSummary> items = rows.stream().map(r -> {
+            ContactRow c = (ContactRow) r[0];
+            return new ContactSummary(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(),
+                    brandsOf.getOrDefault(c.id(), List.of()), (Instant) r[1], c.createdAt(),
+                    blocksOf.getOrDefault(c.email(), List.of()), freshness.of(c.validatedAt()), c.validatedAt(),
+                    c.validationCategory(), tagsOf.getOrDefault(c.id(), List.of()));
+        }).toList();
+        long count = total == null ? 0 : total;
+        int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
+        return new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), count, pages);
+    }
+
+    /**
+     * The Contacts page filter as SQL on alias {@code c} (" where …"), its
+     * parameters appended to {@code args}. Also used to tag every contact a
+     * filter shows ({@code TagService.bulk}).
+     */
+    public String where(Filter f, long workspace, List<Object> args) {
         StringBuilder link = new StringBuilder("cb.contact_id = c.id and cb.workspace_id = ?");
         args.add(workspace);
         if (f.brand() != null) {
@@ -198,6 +248,13 @@ public class ContactService {
                 default -> throw BadRequestException.validation("blocked", "must be ANY, GLOBAL, BUSINESS or NONE");
             }
         }
+        if (f.tag() != null) {
+            Long tag = jdbc.query("select id from tags where public_id = ? and workspace_id = ?",
+                    (rs, n) -> rs.getLong(1), f.tag(), workspace).stream().findFirst()
+                    .orElseThrow(() -> BadRequestException.validation("tag", "is not a tag of this workspace"));
+            where.append(" and exists (select 1 from contact_tags ct where ct.contact_id = c.id and ct.tag_id = "
+                    + tag + ")");
+        }
         if (f.freshness() != null && !f.freshness().isBlank()) {
             switch (f.freshness().trim().toUpperCase(Locale.ROOT)) {
                 case "FRESH" -> where.append(" and c.validated_at >= ?");
@@ -209,36 +266,7 @@ public class ContactService {
                 args.add(freshness.cutoffTs());
             }
         }
-        Long total = jdbc.queryForObject("select count(*) from contacts c" + where, Long.class, args.toArray());
-        StringBuilder order = new StringBuilder(" order by ");
-        for (Sort.Order o : pageable.getSort()) {
-            order.append(SORT_COLUMNS.get(o.getProperty())).append(o.isAscending() ? " asc" : " desc")
-                    .append(" nulls last, ");
-        }
-        order.append("c.created_at desc, c.id desc");
-        List<Object> all = new ArrayList<>();
-        all.add(workspace);
-        all.addAll(args);
-        all.add(pageable.getPageSize());
-        all.add(pageable.getOffset());
-        List<Object[]> rows = jdbc.query("select c.*, (select min(x.first_seen_at) from contact_brands x where "
-                + "x.contact_id = c.id and x.workspace_id = ?) as first_seen from contacts c" + where + order
-                + " limit ? offset ?", (rs, n) -> new Object[] {MAPPER.mapRow(rs, n),
-                ts(rs.getTimestamp("first_seen"))}, all.toArray());
-        Map<Long, List<BrandRef>> brandsOf = brandRefs(rows.stream().map(r -> ((ContactRow) r[0]).id()).toList(),
-                workspace);
-        Map<String, List<ActiveBlock>> blocksOf = doNotEmail.active(rows.stream().map(r -> ((ContactRow) r[0])
-                .email()).toList(), workspace);
-        List<ContactSummary> items = rows.stream().map(r -> {
-            ContactRow c = (ContactRow) r[0];
-            return new ContactSummary(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(),
-                    brandsOf.getOrDefault(c.id(), List.of()), (Instant) r[1], c.createdAt(),
-                    blocksOf.getOrDefault(c.email(), List.of()), freshness.of(c.validatedAt()), c.validatedAt(),
-                    c.validationCategory());
-        }).toList();
-        long count = total == null ? 0 : total;
-        int pages = (int) ((count + pageable.getPageSize() - 1) / pageable.getPageSize());
-        return new PageResponse<>(items, pageable.getPageNumber(), pageable.getPageSize(), count, pages);
+        return where.toString();
     }
 
     private Map<Long, List<BrandRef>> brandRefs(List<Long> ids, long workspace) {
@@ -252,6 +280,21 @@ public class ContactService {
                 rs -> {
                     out.computeIfAbsent(rs.getLong(1), k -> new ArrayList<>())
                             .add(new BrandRef(rs.getObject(2, UUID.class), rs.getString(3)));
+                }, workspace);
+        return out;
+    }
+
+    /** This workspace's tags of these contacts, by name. */
+    Map<Long, List<TagRef>> tagRefs(List<Long> ids, long workspace) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        String in = ids.stream().map(String::valueOf).collect(Collectors.joining(","));
+        Map<Long, List<TagRef>> out = new LinkedHashMap<>();
+        jdbc.query("select ct.contact_id, t.public_id, t.name from contact_tags ct join tags t on t.id = ct.tag_id "
+                + "where ct.workspace_id = ? and ct.contact_id in (" + in + ") order by lower(t.name)", rs -> {
+                    out.computeIfAbsent(rs.getLong(1), k -> new ArrayList<>())
+                            .add(new TagRef(rs.getObject(2, UUID.class), rs.getString(3)));
                 }, workspace);
         return out;
     }
@@ -280,7 +323,8 @@ public class ContactService {
         return new ContactDetail(c.publicId(), c.email(), c.domain(), c.firstName(), c.lastName(), c.phone(),
                 c.createdAt(), c.updatedAt(), links, lists, validation,
                 doNotEmail.active(List.of(c.email()), workspace).getOrDefault(c.email(), List.of()),
-                freshness.of(c.validatedAt()), c.validatedAt(), c.validationCategory());
+                freshness.of(c.validatedAt()), c.validatedAt(), c.validationCategory(),
+                tagRefs(List.of(c.id()), workspace).getOrDefault(c.id(), List.of()));
     }
 
     /** Newest first: this workspace's entries and those about the shared record. */
@@ -440,6 +484,12 @@ public class ContactService {
         // Consent history moves with the person (the only change the V27 trigger allows).
         int consents = jdbc.update("update consent_records set contact_id = ? where contact_id = ?", keep.id(),
                 other.id());
+        // Tags and audience exports follow the person (rows the kept contact already has stay once).
+        jdbc.update("insert into contact_tags (tag_id, contact_id, workspace_id, tagged_at, actor_label) select tag_id, "
+                + "?, workspace_id, tagged_at, actor_label from contact_tags where contact_id = ? on conflict do nothing",
+                keep.id(), other.id());
+        jdbc.update("insert into audience_export_members (export_id, contact_id) select export_id, ? from "
+                + "audience_export_members where contact_id = ? on conflict do nothing", keep.id(), other.id());
         jdbc.update("update contacts k set first_name = coalesce(k.first_name, o.first_name), last_name = "
                 + "coalesce(k.last_name, o.last_name), phone = coalesce(k.phone, o.phone), created_at = least("
                 + "k.created_at, o.created_at), updated_at = ? from contacts o where k.id = ? and o.id = ?", now,
@@ -509,6 +559,9 @@ public class ContactService {
         int held = jdbc.update("delete from list_held_rows where norm = ?", c.email());
         jdbc.update("delete from list_import_rows where norm = ?", c.email());
         int consents = jdbc.update("delete from consent_records where contact_id = ?", c.id());
+        int tags = jdbc.update("delete from contact_tags where contact_id = ?", c.id());
+        // Its rows in past audience exports go too (the exports' counts stay; they hold no address).
+        jdbc.update("delete from audience_export_members where contact_id = ?", c.id());
         int brandLinks = jdbc.update("delete from contact_brands where contact_id = ?", c.id());
         jdbc.update("delete from contacts where id = ?", c.id());
         Map<String, Object> d = new LinkedHashMap<>();
@@ -519,6 +572,7 @@ public class ContactService {
         d.put("singleChecks", checks);
         d.put("blocks", blocks);
         d.put("consents", consents);
+        d.put("tags", tags);
         if (held > 0) {
             d.put("heldImportRows", held);
         }

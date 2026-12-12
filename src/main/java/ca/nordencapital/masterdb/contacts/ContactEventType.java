@@ -26,5 +26,9 @@ public enum ContactEventType {
      */
     BLOCKED,
     /** A block was removed (details: scope, reason, note). Same visibility as {@link #BLOCKED}. */
-    UNBLOCKED
+    UNBLOCKED,
+    /** A tag of this workspace was put on the contact (details: tag = its name then, via SINGLE or BULK). */
+    TAGGED,
+    /** A tag was taken off (details: tag, via). */
+    UNTAGGED
 }

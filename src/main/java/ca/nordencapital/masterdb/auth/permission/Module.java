@@ -28,6 +28,7 @@ public enum Module {
     SERVERS("Servers", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
     /** Mail server on a VPS: install (CREATE, EDIT = re-run), services, logs, queue (V12). */
     MTA("MTA", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
+    /** Saved filters on contacts: see and preview (VIEW), add (CREATE), edit = a new version (EDIT), archive (DELETE). */
     SEGMENTS("Segments", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
     /** Retired in V27 (never used; replaced by {@link #DO_NOT_EMAIL}): not grantable, kept so old names still read. */
     SUPPRESSION("Suppression", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT), false),
@@ -54,7 +55,13 @@ public enum Module {
      * Rows an import held (blocked, no consent): see them with their addresses (VIEW), release or drop them with a
      * note (EDIT) (V28). Committing a reviewed import is LISTS:CREATE.
      */
-    IMPORT_REVIEW("Import review", EnumSet.of(VIEW, EDIT));
+    IMPORT_REVIEW("Import review", EnumSet.of(VIEW, EDIT)),
+    /** Tags of the current workspace: add (CREATE), rename and tag/untag contacts (EDIT), delete (DELETE) (V30). */
+    TAGS("Tags", EnumSet.of(VIEW, CREATE, EDIT, DELETE)),
+    /** Who may be in an audience, per business and brand: see (VIEW), change = a new version (EDIT) (V32). */
+    SENDING_RULES("Sending rules", EnumSet.of(VIEW, EDIT)),
+    /** Audience Builder: preview counts and past exports (VIEW), build and download a CSV (EXPORT) (V33). */
+    AUDIENCES("Audience builder", EnumSet.of(VIEW, EXPORT));
 
     private final String label;
     private final Set<Action> actions;

@@ -117,5 +117,22 @@ public enum ActivityAction {
     /** Settings of the nightly re-check changed (details: enabled, dailyCap). */
     VALIDATION_RECHECK_CHANGED,
     /** The nightly re-check queued stale addresses in a job (details: job, addresses). */
-    VALIDATION_RECHECK_STARTED
+    VALIDATION_RECHECK_STARTED,
+    /** Tags (details: tag, and the old name on a rename; contacts = how many lost it on a delete). */
+    TAG_CREATED,
+    TAG_RENAMED,
+    TAG_DELETED,
+    /** Contacts tagged or untagged, one or in bulk (details: tag, contacts = how many changed, via). */
+    CONTACTS_TAGGED,
+    CONTACTS_UNTAGGED,
+    /** Segments (details: segment, version, matched). A new filter is a new version (SEGMENT_UPDATED). */
+    SEGMENT_CREATED,
+    SEGMENT_UPDATED,
+    SEGMENT_ARCHIVED,
+    /** Sending rules changed: a new version (details: brand or "Business default", version, before, after). */
+    SENDING_RULES_CHANGED,
+    /** An audience exported as CSV (details: brand, include/exclude segment versions, rules, counts). No addresses. */
+    AUDIENCE_EXPORTED,
+    /** A past audience export downloaded again (details: export, rows). */
+    AUDIENCE_DOWNLOADED
 }

@@ -59,7 +59,7 @@ public class BrandService {
         }
     }
 
-    static final RowMapper<BrandRow> MAPPER = (rs, n) -> new BrandRow(rs.getLong("id"),
+    public static final RowMapper<BrandRow> MAPPER = (rs, n) -> new BrandRow(rs.getLong("id"),
             rs.getObject("public_id", UUID.class), rs.getLong("workspace_id"), rs.getString("name"),
             rs.getString("domain"), rs.getString("sending_domain"), rs.getString("time_zone"),
             rs.getString("language"), ts(rs.getTimestamp("archived_at")), ts(rs.getTimestamp("created_at")),
