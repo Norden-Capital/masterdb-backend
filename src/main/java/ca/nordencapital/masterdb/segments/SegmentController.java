@@ -67,7 +67,7 @@ public class SegmentController {
 
     @Operation(summary = "Preview a filter", description = "`definition` (not saved): how many contacts of this "
             + "workspace match now, and up to 5 masked addresses. Fields (all optional, AND between fields, OR inside "
-            + "one): `brands`, `tags`, `withoutTags`, `lists` (public ids), `firstSource` LIST_IMPORT|MANUAL, "
+            + "one): `brands`, `tags`, `withoutTags`, `lists` (public ids), `firstSource` CONTACT_IMPORT|LIST_IMPORT|MANUAL, "
             + "`domains`, `freshness` FRESH|STALE|NEVER, `validation` VALID|CATCH_ALL|BOUNCE|SOFT_BOUNCE|REJECT|NONE, "
             + "`consent` VALID|NOT_VALID and `doNotEmail` BLOCKED|NOT_BLOCKED (judged for `brands`, or every brand).")
     @RequiresPermission(module = Module.SEGMENTS, action = Action.VIEW)

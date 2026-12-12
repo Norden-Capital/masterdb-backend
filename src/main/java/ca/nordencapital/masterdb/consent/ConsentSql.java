@@ -20,6 +20,14 @@ public final class ConsentSql {
      * time to judge expiry at (a timestamp).
      */
     public static String valid(String emailExpr, long workspaceId, long brandId) {
+        return valid(emailExpr, workspaceId, String.valueOf(brandId));
+    }
+
+    /**
+     * {@link #valid(String, long, long)} with the brand as an SQL expression (a column of the row being checked,
+     * as in a contacts import where each row has its own brand). Never user input.
+     */
+    public static String valid(String emailExpr, long workspaceId, String brandId) {
         return "exists (select 1 from contacts vc cross join lateral (select cr.opted_in_at, cr.expires_at from "
                 + "consent_records cr where cr.contact_id = vc.id and cr.brand_id = " + brandId + " order by "
                 + "cr.opted_in_at desc, cr.id desc limit 1) lc where vc.email = " + emailExpr + " and (lc.expires_at "

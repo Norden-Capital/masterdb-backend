@@ -7,6 +7,7 @@ import static ca.nordencapital.masterdb.auth.permission.Action.CREATE;
 import static ca.nordencapital.masterdb.auth.permission.Action.DELETE;
 import static ca.nordencapital.masterdb.auth.permission.Action.EDIT;
 import static ca.nordencapital.masterdb.auth.permission.Action.EXPORT;
+import static ca.nordencapital.masterdb.auth.permission.Action.IMPORT;
 import static ca.nordencapital.masterdb.auth.permission.Action.RUN;
 import static ca.nordencapital.masterdb.auth.permission.Action.VIEW;
 
@@ -21,8 +22,11 @@ import static ca.nordencapital.masterdb.auth.permission.Action.VIEW;
  */
 public enum Module {
     DASHBOARD("Dashboard", EnumSet.of(VIEW)),
-    /** Contacts of the current workspace: add by hand, edit and link to a brand (EDIT), merge (DELETE) (V26). */
-    CONTACTS("Contacts", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT)),
+    /**
+     * Contacts of the current workspace: add by hand, edit and link to a brand (EDIT), merge (DELETE) (V26); import a
+     * file and review its held rows (IMPORT, V34).
+     */
+    CONTACTS("Contacts", EnumSet.of(VIEW, CREATE, EDIT, DELETE, EXPORT, IMPORT)),
     VALIDATION("Validation", EnumSet.of(VIEW, RUN, EXPORT, DELETE)),
     /** VPS servers: add, connect over SSH, health, domain link (V12; replaced the unused VALIDATION_SERVERS). */
     SERVERS("Servers", EnumSet.of(VIEW, CREATE, EDIT, DELETE, RUN)),
@@ -52,10 +56,10 @@ public enum Module {
      */
     DO_NOT_EMAIL("Do Not Email", EnumSet.of(VIEW, CREATE, DELETE, EXPORT)),
     /**
-     * Rows an import held (blocked, no consent): see them with their addresses (VIEW), release or drop them with a
-     * note (EDIT) (V28). Committing a reviewed import is LISTS:CREATE.
+     * Retired in V34 (held rows moved from Lists to Contacts → Import, now CONTACTS:IMPORT; its grants became that
+     * permission): not grantable, kept so old names still read.
      */
-    IMPORT_REVIEW("Import review", EnumSet.of(VIEW, EDIT)),
+    IMPORT_REVIEW("Import review", EnumSet.of(VIEW, EDIT), false),
     /** Tags of the current workspace: add (CREATE), rename and tag/untag contacts (EDIT), delete (DELETE) (V30). */
     TAGS("Tags", EnumSet.of(VIEW, CREATE, EDIT, DELETE)),
     /** Who may be in an audience, per business and brand: see (VIEW), change = a new version (EDIT) (V32). */

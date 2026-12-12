@@ -420,11 +420,11 @@ public class DoNotEmailService {
 
     // ---- lists ---------------------------------------------------------------------
 
-    /** How many members (rows) of a list are blocked for its brand (none: global and business blocks). */
+    /** How many members (rows) of a list are on Do Not Email (global and business blocks: lists have no brand). */
     public long blockedInList(ListRow l) {
-        Long n = jdbc.queryForObject("select count(*) from list_members m join contacts c on c.id = m.contact_id "
-                + "where m.list_id = ? and c.email in (select s.email from suppressions s where "
-                + Blocks.appliesTo("s", l.workspaceId(), l.brandId()) + ")", Long.class, l.id());
+        Long n = jdbc.queryForObject("select count(*) from list_members m where m.list_id = ? and lower(m.email) in "
+                + "(select s.email from suppressions s where " + Blocks.appliesTo("s", l.workspaceId(), null) + ")",
+                Long.class, l.id());
         return n == null ? 0 : n;
     }
 

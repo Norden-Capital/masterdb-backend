@@ -21,7 +21,15 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
         long inOtherLists, int records, int parts, Instant importStartedAt, Instant importedAt,
         Map<String, Integer> validationCounts, Instant validatedAt, UUID actorPublicId, String actorLabel,
         Instant createdAt, Instant updatedAt, long workspaceId, Long brandId, long erased, String fileSha256,
-        Instant reviewedAt, String reviewedBy, int heldBlocked, int heldNoConsent, int cleanRows) {
+        Instant reviewedAt, String reviewedBy, int heldBlocked, int heldNoConsent, int cleanRows, Kind kind,
+        String importOptions, int readyNew, int readyUpdates, int unknownBrand, int contactsCreated,
+        int contactsUpdated, int consentsRecorded) {
+
+    /**
+     * CHECK: a list uploaded for a bounce check (the Lists page). IMPORT: a contacts import (Contacts → Import),
+     * which reuses the same upload pipeline and stops for review before anything is saved (V34).
+     */
+    public enum Kind { CHECK, IMPORT }
 
     /** Where the file came from. */
     public enum Source { FILE, DRIVE }
@@ -66,7 +74,10 @@ public record ListRow(long id, UUID publicId, String name, String esp, String co
                 ts(rs.getTimestamp("created_at")), ts(rs.getTimestamp("updated_at")), rs.getLong("workspace_id"),
                 (Long) rs.getObject("brand_id"), rs.getLong("erased"), rs.getString("file_sha256"),
                 ts(rs.getTimestamp("reviewed_at")), rs.getString("reviewed_by"), rs.getInt("held_blocked"),
-                rs.getInt("held_no_consent"), rs.getInt("clean_rows"));
+                rs.getInt("held_no_consent"), rs.getInt("clean_rows"), Kind.valueOf(rs.getString("kind")),
+                rs.getString("import_options"), rs.getInt("ready_new"), rs.getInt("ready_updates"),
+                rs.getInt("unknown_brand"), rs.getInt("contacts_created"), rs.getInt("contacts_updated"),
+                rs.getInt("consents_recorded"));
     }
 
     /** A jsonb array of strings (NULL stays null). */

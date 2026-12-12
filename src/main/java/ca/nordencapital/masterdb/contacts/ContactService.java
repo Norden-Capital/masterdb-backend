@@ -218,8 +218,8 @@ public class ContactService {
         }
         if (f.source() != null && !f.source().isBlank()) {
             String s = f.source().trim().toUpperCase(Locale.ROOT);
-            if (!s.equals("LIST_IMPORT") && !s.equals("MANUAL")) {
-                throw BadRequestException.validation("source", "must be LIST_IMPORT or MANUAL");
+            if (!s.equals("LIST_IMPORT") && !s.equals("MANUAL") && !s.equals("CONTACT_IMPORT")) {
+                throw BadRequestException.validation("source", "must be CONTACT_IMPORT, LIST_IMPORT or MANUAL");
             }
             link.append(" and cb.source_type = ?");
             args.add(s);
@@ -378,6 +378,9 @@ public class ContactService {
         ContactRow c = jdbc.queryForObject("select * from contacts where email = ?", MAPPER, norm);
         if (created) {
             event(c.id(), null, null, ContactEventType.CREATED, Map.of("via", "MANUAL"), null, actor, now);
+            // List members with this address (uploaded for a bounce check before) belong to the contact now.
+            jdbc.update("update list_members set contact_id = ? where lower(email) = ? and contact_id is null", c.id(),
+                    norm);
         } else {
             Map<String, Object> filled = new LinkedHashMap<>();
             fill(filled, "firstName", c.firstName(), first);

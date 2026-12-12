@@ -107,20 +107,8 @@ public class ListController {
         return lists.update(caller, id, new UpdateRequest(body.name(), body.esp(), body.country(), body.vertical()));
     }
 
-    public record BrandBody(UUID brandId) {
-    }
-
-    @Operation(summary = "Set the list's brand", description = "`brandId`: a brand of this workspace (not archived). "
-            + "A ready list's contacts are linked to it at once (first source = this list, unless the brand already "
-            + "had them); otherwise when the import runs. 409 while the import is running.")
-    @RequiresPermission(module = Module.LISTS, action = Action.EDIT)
-    @PutMapping("/{id}/brand")
-    public ListView setBrand(@AuthenticationPrincipal AuthPrincipal caller, @PathVariable UUID id,
-            @RequestBody BrandBody body) {
-        return lists.setBrand(caller, id, body.brandId());
-    }
-
-    @Operation(summary = "Delete a list", description = "With its parts and members (the contacts stay). Not while "
+    @Operation(summary = "Delete a list", description = "With its parts and members (contacts are never touched). "
+            + "Not while "
             + "a validation job runs on it.")
     @RequiresPermission(module = Module.LISTS, action = Action.DELETE)
     @DeleteMapping("/{id}")

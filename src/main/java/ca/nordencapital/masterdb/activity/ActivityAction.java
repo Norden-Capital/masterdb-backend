@@ -134,5 +134,22 @@ public enum ActivityAction {
     /** An audience exported as CSV (details: brand, include/exclude segment versions, rules, counts). No addresses. */
     AUDIENCE_EXPORTED,
     /** A past audience export downloaded again (details: export, rows). */
-    AUDIENCE_DOWNLOADED
+    AUDIENCE_DOWNLOADED,
+    /**
+     * Contacts → Import (V34). Target = the file's name. CREATED (details: import, source, file, bytes), UPLOADED
+     * (the whole file is on the server), STARTED (columns mapped: details email column, fields, existing), CHECKED
+     * (every row checked, waiting for review: ready, new, updates, blocked, noConsent, erased, dropped), COMMITTED
+     * ("Import N contacts" pressed), IMPORTED (details: created, updated, consents), FAILED (reason), CANCELLED.
+     */
+    CONTACT_IMPORT_CREATED,
+    CONTACT_IMPORT_UPLOADED,
+    CONTACT_IMPORT_STARTED,
+    CONTACT_IMPORT_CHECKED,
+    CONTACT_IMPORT_COMMITTED,
+    CONTACT_IMPORTED,
+    CONTACT_IMPORT_FAILED,
+    CONTACT_IMPORT_CANCELLED,
+    /** Held rows of a contacts import imported anyway (without consent) or dropped (details: import, rows, note). */
+    CONTACT_IMPORT_ROWS_RELEASED,
+    CONTACT_IMPORT_ROWS_DROPPED
 }

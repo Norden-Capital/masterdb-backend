@@ -325,6 +325,9 @@ class WorkspaceFlowTest extends ListFlowTestBase {
 
     @Test
     void theSameEmailInTwoWorkspacesIsOneContact() throws Exception {
+        // Lists add no contacts: the address is a contact (by hand) in both businesses first.
+        jdbc.update("insert into contacts (email, domain) values ('shared.person@example.com', 'example.com'), "
+                + "('only@loans.test', 'loans.test'), ('only@travel.test', 'travel.test')");
         String loans = importAndWait(upload("Loans file", "email\nShared.Person@Example.com\nonly@loans.test\n",
                 ""), null);
         assertThat(loans).contains("\"status\":\"READY\"");

@@ -20,7 +20,7 @@ import java.util.UUID;
  *     {@code doNotEmail} are judged for (none = every brand of the workspace).</li>
  * <li>{@code tags}: carries any of these tags; {@code withoutTags}: carries none of them.</li>
  * <li>{@code lists}: in any of these lists.</li>
- * <li>{@code firstSource}: LIST_IMPORT or MANUAL (how one of those brands first got the contact).</li>
+ * <li>{@code firstSource}: CONTACT_IMPORT, LIST_IMPORT (lists before V34) or MANUAL (how one of those brands first got the contact).</li>
  * <li>{@code domains}: the address's domain is one of these.</li>
  * <li>{@code freshness}: any of FRESH, STALE, NEVER.</li>
  * <li>{@code validation}: the last conclusive result is any of VALID, CATCH_ALL, BOUNCE, SOFT_BOUNCE, REJECT, or
@@ -35,7 +35,7 @@ public record SegmentDefinition(List<UUID> brands, List<UUID> tags, List<UUID> w
         String doNotEmail) {
 
     static final int MAX_VALUES = 50;
-    static final Set<String> SOURCES = Set.of("LIST_IMPORT", "MANUAL");
+    static final Set<String> SOURCES = Set.of("CONTACT_IMPORT", "LIST_IMPORT", "MANUAL");
     static final Set<String> FRESHNESS = Set.of("FRESH", "STALE", "NEVER");
     static final Set<String> VALIDATION = Set.of("VALID", "CATCH_ALL", "BOUNCE", "SOFT_BOUNCE", "REJECT", "NONE");
     static final Set<String> CONSENT = Set.of("VALID", "NOT_VALID");

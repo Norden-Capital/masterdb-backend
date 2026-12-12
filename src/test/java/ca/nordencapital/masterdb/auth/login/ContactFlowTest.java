@@ -46,10 +46,14 @@ class ContactFlowTest extends ListFlowTestBase {
         return id(res.body());
     }
 
-    /** Uploads and imports a one-column list with this brand (null = none); returns the list id. */
+    /** Imports a one-column file "name.csv" as contacts of this brand (Contacts → Import); returns the import id. */
     String importList(String name, String brand, String... emails) throws Exception {
-        String id = upload(name, String.join("\n", emails) + "\n", brand == null ? ""
-                : ",\"brandId\":\"" + brand + "\"");
+        return importContacts(name + ".csv", brand, emails);
+    }
+
+    /** Uploads a one-column list to check (bounce check only); returns the list id. */
+    String checkList(String name, String... emails) throws Exception {
+        String id = upload(name, String.join("\n", emails) + "\n", "");
         assertThat(importAndWait(id, null)).contains("\"status\":\"READY\"");
         return id;
     }
@@ -65,11 +69,15 @@ class ContactFlowTest extends ListFlowTestBase {
     // ---- import hook, sharing, first source -------------------------------------------
 
     @Test
-    void anImportCreatesContactsAndLinksThemToTheListsBrand() throws Exception {
+    void anImportCreatesContactsAndLinksThemToItsBrand() throws Exception {
         String quick = brand("Quick Loans");
-        String list = importList("June leads", quick, "Ann@Leads.test", "bob@leads.test", "ann@leads.test");
-        assertThat(get("/api/v1/lists/" + list).body()).contains("\"brand\":{\"publicId\":\"" + quick
-                + "\",\"name\":\"Quick Loans\",\"archived\":false}", "\"erased\":0");
+        String imp = uploadImport(owner, "June leads.csv", "Ann@Leads.test\nbob@leads.test\nann@leads.test\n");
+        assertThat(mapImport(owner, imp, "{\"hasHeader\":false,\"columns\":{\"EMAIL\":0},\"defaultBrandId\":\""
+                + quick + "\"}")).contains("\"status\":\"REVIEW\"", "\"ready\":2,\"readyNew\":2,\"readyUpdates\":0",
+                "\"duplicates\":1");
+        // Nothing is saved before "Import".
+        assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isZero();
+        assertThat(commitImport(owner, imp)).contains("\"result\":{\"created\":2,\"updated\":0,\"consents\":0");
 
         HttpResponse<String> page = get("/api/v1/contacts");
         assertThat(page.statusCode()).as(page.body()).isEqualTo(200);
@@ -78,49 +86,47 @@ class ContactFlowTest extends ListFlowTestBase {
 
         String ann = contactId("ann@leads.test");
         HttpResponse<String> detail = get("/api/v1/contacts/" + ann);
-        assertThat(detail.body()).contains("\"sourceType\":\"LIST_IMPORT\"", "\"sourceLabel\":\"June leads\"",
-                "\"sourceList\":\"" + list + "\"", "\"lists\":[{\"publicId\":\"" + list + "\",\"name\":\"June leads\","
-                        + "\"rows\":2}]");
+        assertThat(detail.body()).contains("\"sourceType\":\"CONTACT_IMPORT\"", "\"sourceLabel\":\"June leads.csv\"",
+                "\"sourceList\":\"" + imp + "\"");
         // Newest first; same instant → the order they were written, latest first.
         assertThat(get("/api/v1/contacts/" + ann + "/timeline").body()).containsSubsequence(
-                "\"type\":\"BRAND_LINKED\"", "\"type\":\"ADDED_TO_LIST\"", "\"type\":\"CREATED\"")
-                .contains("\"listName\":\"June leads\"", "\"via\":\"LIST_IMPORT\"");
+                "\"type\":\"BRAND_LINKED\"", "\"type\":\"CREATED\"").contains("\"via\":\"CONTACT_IMPORT\"",
+                "\"importName\":\"June leads.csv\"");
 
-        // A later list with the same address: same contact, first source untouched, one more list entry.
+        // A later file with the same address: same contact, first source untouched; the new one is created.
         clock.advance(Duration.ofHours(2));
-        String second = importList("July leads", quick, "ann@leads.test", "cat@leads.test");
+        String second = uploadImport(owner, "July leads.csv", "ann@leads.test\ncat@leads.test\n");
+        assertThat(mapImport(owner, second, "{\"hasHeader\":false,\"columns\":{\"EMAIL\":0},\"defaultBrandId\":\""
+                + quick + "\"}")).contains("\"readyNew\":1,\"readyUpdates\":1");
+        assertThat(commitImport(owner, second)).contains("\"created\":1");
         assertThat(jdbc.queryForObject("select count(*) from contacts where email = 'ann@leads.test'", Integer.class))
                 .isEqualTo(1);
-        assertThat(get("/api/v1/contacts/" + ann).body()).contains("\"sourceLabel\":\"June leads\"")
-                .doesNotContain("\"sourceLabel\":\"July leads\"").contains(second);
+        assertThat(get("/api/v1/contacts/" + ann).body()).contains("\"sourceLabel\":\"June leads.csv\"")
+                .doesNotContain("\"sourceLabel\":\"July leads.csv\"");
         String timeline = get("/api/v1/contacts/" + ann + "/timeline").body();
-        assertThat(timeline).containsSubsequence("July leads", "June leads");
         assertThat(timeline.split("\"type\":\"BRAND_LINKED\"", -1)).hasSize(2);
         assertThat(timeline.split("\"type\":\"CREATED\"", -1)).hasSize(2);
+        assertThat(get("/api/v1/contacts/imports").body()).contains("\"totalItems\":2");
     }
 
     @Test
-    void aListWithoutBrandLinksNobodyUntilItGetsOne() throws Exception {
-        String list = importList("No brand", null, "dan@leads.test", "eve@leads.test");
-        assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isEqualTo(2);
-        assertThat(get("/api/v1/contacts").body()).contains("\"totalItems\":0");
-        // The timeline already has the list entry, ready for when a brand links them.
-        assertThat(jdbc.queryForObject("select count(*) from contact_events where type = 'ADDED_TO_LIST'",
-                Integer.class)).isEqualTo(2);
+    void aListToCheckAddsNoContactsAndItsRowsJoinTheirContactLater() throws Exception {
+        String list = checkList("No contacts", "dan@leads.test", "Eve@Leads.test");
+        assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from contact_events", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from list_members where contact_id is null", Integer.class))
+                .isEqualTo(2);
+        assertThat(get("/api/v1/lists/" + list).body()).doesNotContain("\"brand\"", "\"review\"");
 
-        String brand = brand("Easy Cash");
-        HttpResponse<String> set = client.send("PUT", "/api/v1/lists/" + list + "/brand", owner,
-                "{\"brandId\":\"" + brand + "\"}");
-        assertThat(set.statusCode()).as(set.body()).isEqualTo(200);
-        assertThat(set.body()).contains("\"name\":\"Easy Cash\"");
-        assertThat(get("/api/v1/contacts").body()).contains("\"totalItems\":2");
-        assertThat(jdbc.queryForObject("select details::text from activity_log where action = 'LIST_BRAND_SET'",
-                String.class)).contains("\"linked\": 2", "— → Easy Cash");
-        assertThat(get("/api/v1/brands/" + brand).body()).contains("\"contacts\":2", "\"lists\":1");
-        // Lists permission, not Brands, decides who may set it.
-        String admin = member("LISTS:VIEW");
-        assertThat(client.send("PUT", "/api/v1/lists/" + list + "/brand", admin, "{\"brandId\":\"" + brand + "\"}")
-                .statusCode()).isEqualTo(403);
+        // Added by hand, or imported: the list's row now points to the contact.
+        String easy = brand("Easy Cash");
+        assertThat(addContact(owner, "{\"email\":\"dan@leads.test\",\"brandId\":\"" + easy + "\"}").statusCode())
+                .isEqualTo(201);
+        importList("Eve", easy, "eve@leads.test");
+        assertThat(jdbc.queryForObject("select count(*) from list_members where contact_id is null", Integer.class))
+                .isZero();
+        assertThat(get("/api/v1/contacts/" + contactId("eve@leads.test")).body()).contains("\"lists\":[{"
+                + "\"publicId\":\"" + list + "\",\"name\":\"No contacts\",\"rows\":1}]");
     }
 
     @Test
@@ -195,7 +201,7 @@ class ContactFlowTest extends ListFlowTestBase {
         clock.advance(Duration.ofMinutes(5));
         HttpResponse<String> linked = client.send("POST", "/api/v1/contacts/" + hal + "/brands", owner,
                 "{\"brandId\":\"" + easy + "\"}");
-        assertThat(linked.body()).containsSubsequence("\"name\":\"Quick Loans\"", "\"sourceLabel\":\"Leads\"",
+        assertThat(linked.body()).containsSubsequence("\"name\":\"Quick Loans\"", "\"sourceLabel\":\"Leads.csv\"",
                 "\"name\":\"Easy Cash\"", "\"sourceLabel\":\"Added by hand\"");
     }
 
@@ -238,22 +244,23 @@ class ContactFlowTest extends ListFlowTestBase {
         clock.advance(Duration.ofHours(1));
         String max = contactId("max@dup.test");
         String dup = contactId("m.a.x@dup.test");
+        checkList("Both", "max@dup.test", "m.a.x@dup.test");
 
         // Keep the later one: the brand link with the earlier first source wins.
         HttpResponse<String> merged = client.send("POST", "/api/v1/contacts/" + dup + "/merge", owner,
                 "{\"contactId\":\"" + max + "\"}");
         assertThat(merged.statusCode()).as(merged.body()).isEqualTo(200);
         assertThat(merged.body()).contains("\"email\":\"m.a.x@dup.test\"", "\"phone\":\"555-0199\"",
-                "\"sourceLabel\":\"Early\"", "\"sourceList\":\"" + early + "\"", "Easy Cash")
-                .doesNotContain("\"sourceLabel\":\"Late\"");
+                "\"sourceLabel\":\"Early.csv\"", "\"sourceList\":\"" + early + "\"", "Easy Cash")
+                .doesNotContain("\"sourceLabel\":\"Late.csv\"");
         assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isEqualTo(1);
         assertThat(get("/api/v1/contacts/" + max).statusCode()).isEqualTo(404);
         assertThat(jdbc.queryForObject("select count(distinct contact_id) from list_members", Integer.class))
                 .isEqualTo(1);
         String timeline = get("/api/v1/contacts/" + dup + "/timeline").body();
         assertThat(timeline).startsWith("{\"items\":[{").contains("\"type\":\"MERGED\"", "\"merged\":\"max@dup.test\"",
-                "\"listName\":\"Early\"", "\"listName\":\"Late\"");
-        assertThat(timeline.indexOf("\"type\":\"MERGED\"")).isLessThan(timeline.indexOf("\"listName\":\"Early\""));
+                "\"importName\":\"Early.csv\"", "\"importName\":\"Late.csv\"");
+        assertThat(timeline.indexOf("\"type\":\"MERGED\"")).isLessThan(timeline.indexOf("\"importName\":\"Early.csv\""));
         assertThat(jdbc.queryForObject("select target_label from activity_log where action = 'CONTACTS_MERGED'",
                 String.class)).isEqualTo("m.a.x@dup.test");
 
@@ -266,7 +273,8 @@ class ContactFlowTest extends ListFlowTestBase {
     @Test
     void erasingRemovesThePersonalDataKeepsAHashAndBlocksReimport() throws Exception {
         String quick = brand("Quick Loans");
-        String list = importList("Leads", quick, "nia@gone.test", "oz@stay.test");
+        importList("Leads", quick, "nia@gone.test", "oz@stay.test");
+        String list = checkList("Leads", "nia@gone.test", "oz@stay.test");
         String nia = contactId("nia@gone.test");
         client.send("PUT", "/api/v1/contacts/" + nia, owner, "{\"firstName\":\"Nia\"}");
         jdbc.update("insert into validation_checks (email, domain, server_name, server_ip, helo_host, mail_from, "
@@ -299,9 +307,13 @@ class ContactFlowTest extends ListFlowTestBase {
         HttpResponse<String> byHand = addContact(owner, "{\"email\":\"nia@gone.test\",\"brandId\":\"" + quick + "\"}");
         assertThat(byHand.statusCode()).isEqualTo(409);
         assertThat(byHand.body()).contains("\"code\":\"CONTACT_ERASED\"");
-        String again = importList("Again", quick, "Nia@Gone.test", "pat@new.test");
+        String again = checkList("Again", "Nia@Gone.test", "pat@new.test");
         assertThat(get("/api/v1/lists/" + again).body()).contains("\"erased\":1", "\"records\":1");
         assertThat(emails(again)).containsExactly("pat@new.test");
+        String imp = uploadImport(owner, "Again.csv", "Nia@Gone.test\npat@new.test\n");
+        assertThat(mapImport(owner, imp, "{\"hasHeader\":false,\"columns\":{\"EMAIL\":0},\"defaultBrandId\":\""
+                + quick + "\"}")).contains("\"erased\":1", "\"ready\":1");
+        assertThat(commitImport(owner, imp)).contains("\"created\":1");
         assertThat(jdbc.queryForObject("select count(*) from contacts where email = 'nia@gone.test'", Integer.class))
                 .isZero();
     }
@@ -311,7 +323,8 @@ class ContactFlowTest extends ListFlowTestBase {
     @Test
     void aCompletedValidationJobGoesOnTheTimeline() throws Exception {
         String quick = brand("Quick Loans");
-        String list = importList("Leads", quick, "quinn@check.test");
+        importList("Leads", quick, "quinn@check.test");
+        String list = checkList("Leads", "quinn@check.test");
         long job = jdbc.queryForObject("insert into validation_jobs (name, status, total, pending, valid, created_at, "
                 + "started_at, updated_at, workspace_id, list_id) values ('Leads check', 'COMPLETED', 1, 0, 1, now(), "
                 + "now(), now(), " + LOANS + ", (select id from lists where public_id = ?::uuid)) returning id",

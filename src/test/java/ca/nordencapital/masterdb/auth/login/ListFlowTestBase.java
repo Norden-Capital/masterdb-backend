@@ -173,6 +173,63 @@ abstract class ListFlowTestBase extends DnsFlowTestBase {
         return body;
     }
 
+    // ---- contacts import helpers (Contacts → Import) ------------------------------------------------
+
+    /** Starts a contacts import of this file and sends it in 64 KB chunks; returns its id (status MAPPING). */
+    String uploadImport(String token, String fileName, String content) throws Exception {
+        byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+        HttpResponse<String> created = client.send("POST", "/api/v1/contacts/imports", token, "{\"source\":\"FILE\","
+                + "\"fileName\":\"" + fileName + "\",\"fileSize\":" + bytes.length + "}");
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+        String id = id(created.body());
+        for (int off = 0; off < bytes.length; off += CHUNK) {
+            HttpResponse<String> res = raw.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port
+                            + "/api/v1/contacts/imports/" + id + "/upload?offset=" + off))
+                    .header("Cookie", "md_session=" + token).header("Content-Type", "application/octet-stream")
+                    .PUT(HttpRequest.BodyPublishers.ofByteArray(Arrays.copyOfRange(bytes, off, Math.min(bytes.length,
+                            off + CHUNK)))).build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(res.statusCode()).as(res.body()).isEqualTo(200);
+        }
+        return id;
+    }
+
+    /** Maps the columns ({@code mapping}: the body of POST …/map) and waits for REVIEW (or FAILED). */
+    String mapImport(String token, String id, String mapping) throws Exception {
+        HttpResponse<String> res = client.send("POST", "/api/v1/contacts/imports/" + id + "/map", token, mapping);
+        assertThat(res.statusCode()).as(res.body()).isEqualTo(200);
+        return waitForImport(token, id, "\"status\":\"REVIEW\"", "\"status\":\"FAILED\"");
+    }
+
+    /** "Import N contacts" and wait for READY (or FAILED). */
+    String commitImport(String token, String id) throws Exception {
+        HttpResponse<String> res = client.send("POST", "/api/v1/contacts/imports/" + id + "/commit", token, null);
+        assertThat(res.statusCode()).as(res.body()).isEqualTo(200);
+        return waitForImport(token, id, "\"status\":\"READY\"", "\"status\":\"FAILED\"");
+    }
+
+    String waitForImport(String token, String id, String... texts) throws Exception {
+        Instant end = Instant.now().plus(Duration.ofSeconds(30));
+        String body = client.send("GET", "/api/v1/contacts/imports/" + id, token, null).body();
+        while (Arrays.stream(texts).noneMatch(body::contains) && Instant.now().isBefore(end)) {
+            Thread.sleep(50);
+            body = client.send("GET", "/api/v1/contacts/imports/" + id, token, null).body();
+        }
+        assertThat(body).containsAnyOf(texts);
+        return body;
+    }
+
+    /**
+     * Imports a one-column file of addresses as contacts of this brand (as the Owner), held rows left held;
+     * returns the import id (READY).
+     */
+    String importContacts(String fileName, String brand, String... emails) throws Exception {
+        String id = uploadImport(owner, fileName, String.join("\n", emails) + "\n");
+        assertThat(mapImport(owner, id, "{\"hasHeader\":false,\"columns\":{\"EMAIL\":0},\"defaultBrandId\":\""
+                + brand + "\"}")).contains("\"status\":\"REVIEW\"");
+        assertThat(commitImport(owner, id)).contains("\"status\":\"READY\"");
+        return id;
+    }
+
     List<String> emails(String id) {
         return jdbc.queryForList("select m.email from list_members m join lists l on l.id = m.list_id where "
                 + "l.public_id = ?::uuid order by m.seq", String.class, id);

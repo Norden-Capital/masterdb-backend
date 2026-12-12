@@ -67,7 +67,7 @@ public class ContactController {
     }
 
     @Operation(summary = "Contacts", description = "Contacts linked to a brand of the current workspace, newest "
-            + "first. `q` searches the address and the name; `brand` (brand public id), `source` LIST_IMPORT|MANUAL "
+            + "first. `q` searches the address and the name; `brand` (brand public id), `source` CONTACT_IMPORT|LIST_IMPORT|MANUAL "
             + "(how a brand of this workspace got it), `domain` (exact), `blocked` ANY|GLOBAL|BUSINESS|NONE (Do Not "
             + "Email), `freshness` FRESH|STALE|NEVER (validation less than 6 months old, older, never), `tag` (tag public "
             + "id). Each row has its active `blocks` seen here, its `freshness` and this workspace's `tags`. Sort: email, domain, name, createdAt, firstSeenAt.")

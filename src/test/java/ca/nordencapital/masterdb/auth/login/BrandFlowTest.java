@@ -70,8 +70,10 @@ class BrandFlowTest extends ListFlowTestBase {
         assertThat(get("/api/v1/brands?archived=true").body()).containsSubsequence("Quick Loans CA", "Easy Cash");
         assertThat(get("/api/v1/brands/options").body()).containsSubsequence("\"name\":\"Quick Loans CA\","
                 + "\"archived\":false", "\"name\":\"Easy Cash\",\"archived\":true");
-        // An archived brand can't take a new list.
-        HttpResponse<String> refused = create("Leads", "leads.csv", 10, ",\"brandId\":\"" + second + "\"");
+        // An archived brand can't take an import.
+        String imp = uploadImport(owner, "leads.csv", "lee@brand.test\n");
+        HttpResponse<String> refused = post("/api/v1/contacts/imports/" + imp + "/map", "{\"columns\":{\"EMAIL\":0},"
+                + "\"defaultBrandId\":\"" + second + "\"}");
         assertThat(refused.statusCode()).isEqualTo(409);
         assertThat(refused.body()).contains("\"code\":\"BRAND_ARCHIVED\"");
         assertThat(client.send("POST", "/api/v1/brands/" + second + "/restore", owner, null).body())

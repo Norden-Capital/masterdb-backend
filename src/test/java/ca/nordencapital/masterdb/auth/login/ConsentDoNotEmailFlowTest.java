@@ -61,22 +61,10 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
         return client.send("POST", "/api/v1/do-not-email", token, body);
     }
 
-    String importList(String name, String brand, String... emails) throws Exception {
-        String id = upload(name, String.join("\n", emails) + "\n", ",\"brandId\":\"" + brand + "\"");
+    /** Uploads a one-column list to check (bounce check only: no contacts); returns the list id. */
+    String checkList(String name, String... emails) throws Exception {
+        String id = upload(name, String.join("\n", emails) + "\n", "");
         assertThat(importAndWait(id, null)).contains("\"status\":\"READY\"");
-        return id;
-    }
-
-    /** Imports a file whose blocked rows are held, releases them, commits; returns the READY list. */
-    String importReleasingBlocks(String name, String brand, int blocked, String... emails) throws Exception {
-        String id = upload(name, String.join("\n", emails) + "\n", ",\"brandId\":\"" + brand + "\"");
-        assertThat(post("/api/v1/lists/" + id + "/import", null).statusCode()).isEqualTo(200);
-        assertThat(waitFor(id, "\"status\":\"REVIEW\"", "\"status\":\"READY\"", "\"status\":\"FAILED\""))
-                .contains("\"status\":\"REVIEW\"", "{\"reason\":\"BLOCKED\",\"held\":" + blocked + ",");
-        assertThat(post("/api/v1/lists/" + id + "/held/release", "{\"reason\":\"BLOCKED\",\"note\":\"Keep them "
-                + "listed\"}").body()).contains("\"rows\":" + blocked);
-        assertThat(post("/api/v1/lists/" + id + "/commit", null).statusCode()).isEqualTo(200);
-        assertThat(waitFor(id, "\"status\":\"READY\"", "\"status\":\"FAILED\"")).contains("\"status\":\"READY\"");
         return id;
     }
 
@@ -336,23 +324,19 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
     @Test
     void listsShowBlockedAddressesAndDoNotCountThemAsUsable() throws Exception {
         String quick = brand("Quick Loans");
-        String easy = brand("Easy Cash");
         block(owner, "{\"email\":\"hal@list.test\",\"scope\":\"GLOBAL\",\"reason\":\"HARD_BOUNCE\",\"note\":\"b\"}");
         block(owner, "{\"email\":\"ivy@list.test\",\"scope\":\"BRAND\",\"brandId\":\"" + quick
                 + "\",\"reason\":\"UNSUBSCRIBE\",\"note\":\"u\"}");
-        block(owner, "{\"email\":\"jo@list.test\",\"scope\":\"BRAND\",\"brandId\":\"" + easy
-                + "\",\"reason\":\"UNSUBSCRIBE\",\"note\":\"u\"}");
+        block(owner, "{\"email\":\"jo@list.test\",\"scope\":\"WORKSPACE\",\"reason\":\"UNSUBSCRIBE\",\"note\":\"u\"}");
 
-        // The blocked addresses are held by the import; released, they are imported (the contact stays, with its
-        // block) but shown as blocked.
-        String list = importReleasingBlocks("Leads", quick, 2, "hal@list.test", "Ivy@List.test", "jo@list.test",
-                "kai@list.test");
+        // A list has no brand and holds nothing: every row is imported; global and business blocks are shown.
+        String list = checkList("Leads", "hal@list.test", "Ivy@List.test", "jo@list.test", "kai@list.test");
         String detail = get("/api/v1/lists/" + list).body();
         assertThat(detail).contains("\"imported\":4", "\"blocked\":2", "\"usable\":2");
         String members = get("/api/v1/lists/" + list + "/emails").body();
         // As in the file (the domain lowercased by the import); a member without a block has no "blocked".
         assertThat(members).containsSubsequence("hal@list.test\",\"blocked\":\"HARD_BOUNCE\"",
-                "Ivy@list.test\",\"blocked\":\"UNSUBSCRIBE\"", "jo@list.test\"}", "kai@list.test\"}");
+                "Ivy@list.test\"}", "jo@list.test\",\"blocked\":\"UNSUBSCRIBE\"", "kai@list.test\"}");
         assertThat(get("/api/v1/lists/" + list + "/emails?q=hal").body()).contains("\"blocked\":\"HARD_BOUNCE\"");
 
         HttpResponse<String> all = client.send("GET", "/api/v1/lists/" + list + "/export", owner, null);
@@ -360,19 +344,15 @@ class ConsentDoNotEmailFlowTest extends ListFlowTestBase {
         HttpResponse<String> clean = client.send("GET", "/api/v1/lists/" + list + "/export?excludeBlocked=true",
                 owner, null);
         assertThat(clean.statusCode()).isEqualTo(200);
-        assertThat(clean.body()).contains("jo@list.test", "kai@list.test").doesNotContain("hal@list.test",
-                "Ivy@list.test");
-
-        // A list in the same business with another brand: only the global block applies there... and Easy's own.
-        String other = importReleasingBlocks("Easy leads", easy, 2, "hal@list.test", "ivy@list.test",
+        assertThat(clean.body()).contains("Ivy@list.test", "kai@list.test").doesNotContain("hal@list.test",
                 "jo@list.test");
-        assertThat(get("/api/v1/lists/" + other).body()).contains("\"blocked\":2", "\"usable\":1");
     }
 
     @Test
     void aHardInvalidValidationResultBecomesAGlobalHardBounceBlock() throws Exception {
         String quick = brand("Quick Loans");
-        String list = importList("Leads", quick, "lou@check.test", "mo@check.test", "ned@check.test");
+        importContacts("Leads.csv", quick, "lou@check.test", "mo@check.test", "ned@check.test");
+        String list = checkList("Leads", "lou@check.test", "mo@check.test", "ned@check.test");
         long job = jdbc.queryForObject("insert into validation_jobs (name, status, total, pending, valid, bounce, "
                 + "soft_bounce, created_at, started_at, updated_at, workspace_id, list_id) values ('Leads check', "
                 + "'COMPLETED', 3, 0, 1, 1, 1, now(), now(), now(), " + LOANS + ", (select id from lists where public_id = ?::uuid)) "

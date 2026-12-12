@@ -4,10 +4,9 @@ import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
-import ca.nordencapital.masterdb.brands.BrandService;
-import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
 import ca.nordencapital.masterdb.lists.ListHooks;
 import ca.nordencapital.masterdb.lists.ListRow;
+import ca.nordencapital.masterdb.lists.ListRow.Kind;
 import ca.nordencapital.masterdb.lists.ListRow.Source;
 import ca.nordencapital.masterdb.lists.ListRow.Status;
 import ca.nordencapital.masterdb.lists.ListService;
@@ -51,7 +50,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Add list: the list's details, then its file, either uploaded from the PC in
+ * Upload list to check (and, through {@link #createImport}, a contacts
+ * import: the same pipeline): the list's details, then its file, either uploaded from the PC in
  * chunks (each under 4 MB, so it passes the website's proxy and Vercel's body
  * limit) or downloaded by the server from a Google Drive link. Progress is
  * what the server has written to disk, never a guess. Once the whole file is
@@ -77,16 +77,14 @@ public class ListUploadService implements ListHooks {
     private final Duration uploadExpiry;
     private final Duration reviewExpiry;
     private final Map<UUID, Object> locks = new ConcurrentHashMap<>();
-    private final BrandService brands;
 
     public ListUploadService(JdbcTemplate jdbc, ListService lists, ListFiles files, ListImporter importer,
             DriveDownloader drive, UploadFinish finish, ActivityLog activity, Clock clock,
             PlatformTransactionManager transactions,
             @Value("${app.lists.chunk-max:4MB}") DataSize chunkMax,
-            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry, BrandService brands,
+            @Value("${app.lists.upload-expiry:48h}") Duration uploadExpiry,
             @Value("${app.lists.review-expiry:14d}") Duration reviewExpiry) {
         this.reviewExpiry = reviewExpiry;
-        this.brands = brands;
         this.jdbc = jdbc;
         this.lists = lists;
         this.files = files;
@@ -101,7 +99,11 @@ public class ListUploadService implements ListHooks {
     }
 
     public record CreateRequest(String name, String esp, String country, String vertical, Boolean removeDuplicates,
-            Integer splitBy, Source source, String fileName, Long fileSize, String driveUrl, UUID brandId) {
+            Integer splitBy, Source source, String fileName, Long fileSize, String driveUrl) {
+    }
+
+    /** Where a file comes from: the PC ({@code fileName}, {@code fileSize}) or a Drive link. */
+    private record Origin(Source source, String sourceName, Long size, DriveLink link) {
     }
 
     /** Where an upload stands: bytes the server has on disk out of the file's size. */
@@ -125,12 +127,26 @@ public class ListUploadService implements ListHooks {
             throw BadRequestException.validation("splitBy", "must be 0 (no split) to " + MAX_SPLIT);
         }
         boolean dedupe = Boolean.TRUE.equals(req.removeDuplicates());
-        Source source = req.source() == null ? Source.FILE : req.source();
-        String sourceName;
-        Long size = null;
-        DriveLink link = null;
+        Origin origin = origin(req.source(), req.fileName(), req.fileSize(), req.driveUrl());
+        UUID publicId = insert(caller, Kind.CHECK, name, esp, country, vertical, dedupe, split, origin);
+        return lists.view(lists.find(publicId));
+    }
+
+    /**
+     * A contacts import (Contacts → Import): only the file (or Drive link); it is named after the file. Duplicates
+     * in the file are always dropped (the first row wins). Answers the new import (status UPLOADING or DOWNLOADING).
+     */
+    public ListRow createImport(AuthPrincipal caller, Source source, String fileName, Long fileSize, String driveUrl) {
+        Origin origin = origin(source, fileName, fileSize, driveUrl);
+        String name = origin.source() == Source.FILE ? origin.sourceName() : "Google Drive file";
+        UUID publicId = insert(caller, Kind.IMPORT, cut(name, ListService.MAX_TEXT), "", "", "", true, 0, origin);
+        return lists.find(publicId, Kind.IMPORT);
+    }
+
+    private Origin origin(Source requested, String fileName, Long fileSize, String driveUrl) {
+        Source source = requested == null ? Source.FILE : requested;
         if (source == Source.FILE) {
-            String file = req.fileName() == null ? "" : req.fileName().trim();
+            String file = fileName == null ? "" : fileName.trim();
             String lower = file.toLowerCase(Locale.ROOT);
             if (!lower.endsWith(".txt") && !lower.endsWith(".csv")) {
                 throw BadRequestException.validation("fileName", "must be a .txt or .csv file");
@@ -138,66 +154,68 @@ public class ListUploadService implements ListHooks {
             if (file.length() > 255) {
                 throw BadRequestException.validation("fileName", "is longer than 255 characters");
             }
-            if (req.fileSize() == null || req.fileSize() <= 0) {
+            if (fileSize == null || fileSize <= 0) {
                 throw BadRequestException.validation("fileSize", "the file is empty");
             }
-            if (req.fileSize() > files.maxFileSize()) {
+            if (fileSize > files.maxFileSize()) {
                 throw new ListException(HttpStatus.CONTENT_TOO_LARGE, ErrorCode.CONTENT_TOO_LARGE, "This file is over "
-                        + DriveDownloader.size(files.maxFileSize()) + ", the most MasterDB takes in one list.");
+                        + DriveDownloader.size(files.maxFileSize()) + ", the most MasterDB takes in one file.");
             }
-            sourceName = file;
-            size = req.fileSize();
-        } else {
-            link = DriveLink.parse(req.driveUrl());
-            sourceName = req.driveUrl().trim();
+            return new Origin(source, file, fileSize, null);
         }
+        DriveLink link = DriveLink.parse(driveUrl);
+        return new Origin(source, driveUrl.trim(), null, link);
+    }
+
+    private UUID insert(AuthPrincipal caller, Kind kind, String name, String esp, String country, String vertical,
+            boolean dedupe, int split, Origin origin) {
         long workspaceId = CurrentWorkspace.id();
-        BrandRow brand = req.brandId() == null ? null : brands.usable("brandId", req.brandId());
-        Long brandId = brand == null ? null : brand.id();
         UUID publicId = UUID.randomUUID();
-        files.create(publicId, size == null ? 0 : size);
+        files.create(publicId, origin.size() == null ? 0 : origin.size());
         Timestamp now = Timestamp.from(clock.instant());
-        Status status = source == Source.FILE ? Status.UPLOADING : Status.DOWNLOADING;
-        Long sizeFinal = size;
+        Status status = origin.source() == Source.FILE ? Status.UPLOADING : Status.DOWNLOADING;
         long id;
         try {
             id = tx.execute(s -> {
                 Long newId = jdbc.queryForObject("insert into lists (public_id, name, esp, country, vertical, "
                         + "remove_duplicates, split_size, source, source_name, status, file_size, actor_public_id, "
-                        + "actor_label, created_at, updated_at, workspace_id, brand_id) values "
+                        + "actor_label, created_at, updated_at, workspace_id, kind) values "
                         + "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) returning id",
-                        Long.class, publicId, name, esp, country, vertical, dedupe, split, source.name(), sourceName,
-                        status.name(), sizeFinal, caller.userPublicId(), cut(caller.email(), 254), now, now,
-                        workspaceId, brandId);
+                        Long.class, publicId, name, esp, country, vertical, dedupe, split, origin.source().name(),
+                        origin.sourceName(), status.name(), origin.size(), caller.userPublicId(),
+                        cut(caller.email(), 254), now, now, workspaceId, kind.name());
                 Map<String, Object> d = new LinkedHashMap<>();
-                d.put("list", publicId.toString());
-                d.put("source", source.name());
-                d.put("file", source == Source.FILE ? sourceName : "Google Drive");
-                if (sizeFinal != null) {
-                    d.put("bytes", sizeFinal);
+                d.put(kind == Kind.CHECK ? "list" : "import", publicId.toString());
+                d.put("source", origin.source().name());
+                d.put("file", origin.source() == Source.FILE ? origin.sourceName() : "Google Drive");
+                if (origin.size() != null) {
+                    d.put("bytes", origin.size());
                 }
-                d.put("removeDuplicates", dedupe);
-                d.put("splitBy", split);
-                if (brand != null) {
-                    d.put("brand", brand.name());
+                if (kind == Kind.CHECK) {
+                    d.put("removeDuplicates", dedupe);
+                    d.put("splitBy", split);
                 }
-                activity.record(ActivityAction.LIST_CREATED, Party.of(caller), Party.label(name), d);
+                activity.record(kind == Kind.CHECK ? ActivityAction.LIST_CREATED : ActivityAction.CONTACT_IMPORT_CREATED,
+                        Party.of(caller), Party.label(name), d);
                 return newId;
             });
         } catch (RuntimeException e) {
             files.delete(publicId);
             throw e;
         }
-        if (link != null) {
-            drive.start(id, link);
+        if (origin.link() != null) {
+            drive.start(id, origin.link());
         }
-        return lists.view(lists.find(publicId));
+        return publicId;
     }
 
     // ---- chunks ------------------------------------------------------------------
 
     public UploadState state(UUID publicId) {
-        ListRow l = lists.find(publicId);
+        return state(lists.find(publicId));
+    }
+
+    public UploadState state(ListRow l) {
         return new UploadState(l.publicId(), l.status(), l.received(), l.fileSize(), l.message());
     }
 
@@ -208,12 +226,17 @@ public class ListUploadService implements ListHooks {
      * is refused with 409 UPLOAD_OFFSET_MISMATCH and the right offset.
      */
     public UploadState chunk(AuthPrincipal caller, UUID publicId, long offset, InputStream body) {
+        return chunk(caller, publicId, Kind.CHECK, offset, body);
+    }
+
+    /** {@link #chunk(AuthPrincipal, UUID, long, InputStream)} for a list or a contacts import. */
+    public UploadState chunk(AuthPrincipal caller, UUID publicId, Kind kind, long offset, InputStream body) {
         synchronized (locks.computeIfAbsent(publicId, k -> new Object())) {
-            ListRow l = lists.find(publicId);
+            ListRow l = lists.find(publicId, kind);
             if (l.status() != Status.UPLOADING) {
                 throw new ConflictException(l.status() == Status.MAPPING || l.status().busy()
                         || l.status().checked() ? "This file is already uploaded."
-                        : "This list is not waiting for a file.");
+                        : "This " + noun(l) + " is not waiting for a file.");
             }
             long received = l.received();
             long size = l.fileSize();
@@ -223,7 +246,7 @@ public class ListUploadService implements ListHooks {
             }
             Path path = files.path(publicId);
             if (!Files.exists(path)) {
-                throw new ConflictException("The upload was cancelled. Add the list again.");
+                throw new ConflictException("The upload was cancelled. Upload the file again.");
             }
             long pos = received;
             try (FileChannel ch = FileChannel.open(path, StandardOpenOption.WRITE)) {
@@ -268,14 +291,17 @@ public class ListUploadService implements ListHooks {
             if (pos == size) {
                 finish.uploaded(caller, l, pos);
             }
-            return state(publicId);
+            return state(lists.find(publicId, kind));
         }
     }
 
     // ---- mapping and import ------------------------------------------------------------
 
     public Preview preview(UUID publicId) {
-        ListRow l = lists.find(publicId);
+        return preview(lists.find(publicId));
+    }
+
+    public Preview preview(ListRow l) {
         if (l.status() != Status.MAPPING) {
             throw new ConflictException("The preview is only there between the upload and the import.");
         }
@@ -296,6 +322,9 @@ public class ListUploadService implements ListHooks {
         if (l.status() != Status.MAPPING) {
             throw new ConflictException(l.status().busy() ? "This list is already being imported."
                     : "This list is not waiting for its column choice.");
+        }
+        if (l.kind() != Kind.CHECK) {
+            throw new ConflictException("This is a contacts import: map its columns under Contacts → Import.");
         }
         Guess g = UploadFinish.guess(files.path(l.publicId()));
         boolean header = hasHeader == null ? Boolean.TRUE.equals(l.hasHeader()) : hasHeader;
@@ -343,15 +372,16 @@ public class ListUploadService implements ListHooks {
                 Timestamp.from(now.minus(uploadExpiry)), Timestamp.from(now.minus(uploadExpiry.multipliedBy(3))),
                 Timestamp.from(now.minus(reviewExpiry)));
         for (ListRow l : stale) {
+            String again = l.kind() == Kind.CHECK ? " Upload the list again." : " Import the file again.";
             jdbc.update("update lists set status = 'FAILED', message = ?, updated_at = ? where id = ? and status = ?",
                     switch (l.status()) {
-                        case UPLOADING -> "The upload was not finished in time. Add the list again.";
-                        case REVIEW -> "The review was never committed. Add the list again.";
-                        default -> "The email column was never chosen. Add the list again.";
+                        case UPLOADING -> "The upload was not finished in time." + again;
+                        case REVIEW -> "The review was never finished: nothing was imported." + again;
+                        default -> "The columns were never chosen." + again;
                     },
                     Timestamp.from(now), l.id(), l.status().name());
             files.delete(l.publicId());
-            log.info("list {} expired in {}", l.publicId(), l.status());
+            log.info("{} {} expired in {}", noun(l), l.publicId(), l.status());
         }
     }
 
@@ -378,6 +408,10 @@ public class ListUploadService implements ListHooks {
             case "|" -> '|';
             default -> 0;
         };
+    }
+
+    static String noun(ListRow l) {
+        return l.kind() == Kind.CHECK ? "list" : "import";
     }
 
     private static String text(String field, String value, boolean required) {

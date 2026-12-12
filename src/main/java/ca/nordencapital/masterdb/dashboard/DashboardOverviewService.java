@@ -119,15 +119,10 @@ public class DashboardOverviewService {
             Trend t = trend == null ? null : new Trend(trend.weeks().stream().map(w -> new TrendPoint(w.weekStart(),
                     contactsOk ? w.contacts() : null, dneOk ? w.blocks() : null)).toList());
             Imports i = imports;
-            if (i != null && !p.can(Module.IMPORT_REVIEW, Action.VIEW)) {
-                // The counts stay; the addresses' lists are on the Lists page anyway. Only the review link needs it.
-                i = new Imports(i.recent(), i.listsInReview(), i.heldRows(), i.reviewLists(), i.duplicatesRefused30Days(),
-                        i.duplicatesRefused(), false);
-            }
             return new Overview(workspacePublicId, workspaceName, computedAt, cacheSeconds,
                     contactsOk ? contacts : null, contactsOk ? health : null, dneOk ? doNotEmail : null,
                     p.can(Module.CONSENT, Action.VIEW) ? consent : null,
-                    p.can(Module.LISTS, Action.VIEW) ? i : null,
+                    p.can(Module.CONTACTS, Action.IMPORT) ? i : null,
                     p.can(Module.VALIDATION, Action.VIEW) ? validation : null,
                     p.can(Module.AUDIENCES, Action.VIEW) ? audiences : null,
                     contactsOk || dneOk ? t : null, p.owner() ? all : null);
@@ -142,7 +137,10 @@ public class DashboardOverviewService {
     public record BrandCount(UUID publicId, String name, boolean archived, long contacts) {
     }
 
-    /** {@code type}: LIST_IMPORT or MANUAL; {@code label}: the list name or "Added by hand" (null in bySourceType). */
+    /**
+     * {@code type}: CONTACT_IMPORT, LIST_IMPORT (lists before V34) or MANUAL; {@code label}: the file or list name,
+     * or "Added by hand" (null in bySourceType).
+     */
     public record SourceCount(String type, String label, long contacts) {
     }
 
@@ -175,9 +173,10 @@ public class DashboardOverviewService {
     }
 
     /**
-     * {@code recent}: the newest lists. Held rows waiting for a decision (HELD) on lists of this business, and
-     * the lists that have them. Duplicate files: imports refused because the same file was already imported.
-     * {@code canReview}: the caller may open the review.
+     * Contacts imports (Contacts → Import; shown with CONTACTS:IMPORT, so {@code canReview} is always true now).
+     * {@code recent}: the newest imports. Held rows waiting for a decision (HELD) on imports of this business, and
+     * the imports that have them ({@code listsInReview}, {@code reviewLists}: names kept for the API). Duplicate
+     * files: imports refused because the same file was already imported.
      */
     public record Imports(List<ListItem> recent, long listsInReview, long heldRows, List<ReviewList> reviewLists,
             long duplicatesRefused30Days, long duplicatesRefused, boolean canReview) {
@@ -384,7 +383,8 @@ public class DashboardOverviewService {
                 rs.getObject(1, UUID.class), rs.getString(2), rs.getBoolean(3), rs.getLong(4)), ws, ws);
         lap.mark("brands");
         Contacts contacts = new Contacts(row[0], row[1], row[2], byBrand, List.of(
-                new SourceCount("LIST_IMPORT", null, row[3]), new SourceCount("MANUAL", null, row[4])), top);
+                new SourceCount("CONTACT_IMPORT", null, row[0] - row[3] - row[4]), new SourceCount("LIST_IMPORT", null,
+                row[3]), new SourceCount("MANUAL", null, row[4])), top);
         Map<String, Long> categories = new LinkedHashMap<>();
         categories.put("VALID", row[8]);
         categories.put("CATCH_ALL", row[9]);
@@ -457,18 +457,20 @@ public class DashboardOverviewService {
         // 4. Imports.
         List<ListItem> recentLists = jdbc.query("select l.public_id, l.name, l.status, l.records, (select count(*) "
                 + "from list_held_rows h where h.list_id = l.id and h.status = 'HELD'), l.created_at from lists l where "
-                + "l.workspace_id = ? order by l.created_at desc, l.id desc limit " + RECENT, (rs, n) -> new ListItem(
+                + "l.workspace_id = ? and l.kind = 'IMPORT' order by l.created_at desc, l.id desc limit " + RECENT,
+                (rs, n) -> new ListItem(
                 rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getLong(4), rs.getLong(5),
                 rs.getTimestamp(6).toInstant()), ws);
         List<ReviewList> review = jdbc.query("select l.public_id, l.name, l.status, count(*) from list_held_rows h "
-                + "join lists l on l.id = h.list_id where l.workspace_id = ? and h.status = 'HELD' and l.status in "
+                + "join lists l on l.id = h.list_id where l.workspace_id = ? and l.kind = 'IMPORT' and h.status = 'HELD' "
+                + "and l.status in "
                 + "('REVIEW', 'READY') group by l.id, l.public_id, l.name, l.status order by (l.status = 'REVIEW') "
                 + "desc, l.created_at desc", (rs, n) -> new ReviewList(rs.getObject(1, UUID.class), rs.getString(2),
                 rs.getString(3), rs.getLong(4)), ws);
         long held = review.stream().mapToLong(ReviewList::held).sum();
         long inReview = review.stream().filter(r -> "REVIEW".equals(r.status())).count();
         long[] dup = jdbc.queryForObject("select count(*) filter (where created_at >= ?), count(*) from lists where "
-                + "workspace_id = ? and status = 'FAILED' and message like ?", (rs, n) -> longs(rs, 2),
+                + "workspace_id = ? and kind = 'IMPORT' and status = 'FAILED' and message like ?", (rs, n) -> longs(rs, 2),
                 Timestamp.from(now.minus(Duration.ofDays(30))), ws, SAME_FILE);
         Imports imports = new Imports(recentLists, inReview, held, review.stream().limit(RECENT).toList(), dup[0],
                 dup[1], true);

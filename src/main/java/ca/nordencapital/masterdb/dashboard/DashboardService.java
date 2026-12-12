@@ -118,8 +118,9 @@ public class DashboardService {
 
     private WorkspaceNumbers numbers(WorkspaceRef w, Instant weekAgo) {
         Timestamp since = Timestamp.from(weekAgo);
-        return jdbc.queryForObject("select (select count(*) from lists where workspace_id = ?), "
-                        + "(select coalesce(sum(records), 0) from lists where workspace_id = ? and status = 'READY'), "
+        return jdbc.queryForObject("select (select count(*) from lists where workspace_id = ? and kind = 'CHECK'), "
+                        + "(select coalesce(sum(records), 0) from lists where workspace_id = ? and kind = 'CHECK' and "
+                        + "status = 'READY'), "
                         + "(select count(*) from validation_jobs where workspace_id = ?), "
                         + "(select count(*) from validation_jobs where workspace_id = ? "
                         + "and status in ('RUNNING', 'PREPARING')), "

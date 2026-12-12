@@ -30,7 +30,7 @@ import org.springframework.web.bind.annotation.RestController;
 import java.io.IOException;
 import java.util.UUID;
 
-/** Add list: the details, the file in chunks (or a Drive link), the column choice, the import. */
+/** Upload list to check: the details, the file in chunks (or a Drive link), the column choice, the import. */
 @Tag(name = "Lists")
 @RestController
 @WorkspaceScoped
@@ -46,24 +46,24 @@ public class ListUploadController {
     public record CreateBody(@Size(max = 300) String name, @Size(max = 300) String esp,
             @Size(max = 300) String country, @Size(max = 300) String vertical, Boolean removeDuplicates,
             Integer splitBy, Source source, @Size(max = 300) String fileName, Long fileSize,
-            @Size(max = 2000) String driveUrl, UUID brandId) {
+            @Size(max = 2000) String driveUrl) {
     }
 
     public record ImportBody(Integer emailColumn, Boolean hasHeader) {
     }
 
-    @Operation(summary = "Add a list", description = "The old app's fields (name required; `removeDuplicates`; "
+    @Operation(summary = "Upload a list to check", description = "The old app's fields (name required; `removeDuplicates`; "
             + "`splitBy` 0 = no split). `source` FILE: `fileName` (.txt or .csv) and `fileSize` (at most 2 GB), then "
             + "send the file with PUT …/upload. `source` DRIVE: `driveUrl` (a drive.google.com or docs.google.com "
-            + "link shared as \"Anyone with the link\"); the server downloads it. Optional `brandId` (a brand of this "
-            + "workspace): the imported contacts are linked to it. 201 with the list.")
+            + "link shared as \"Anyone with the link\"); the server downloads it. A list is only for bounce checks: it "
+            + "adds no contacts (Contacts → Import does). 201 with the list.")
     @RequiresPermission(module = Module.LISTS, action = Action.CREATE)
     @PostMapping
     public ResponseEntity<ListView> create(@AuthenticationPrincipal AuthPrincipal caller,
             @Validated @RequestBody CreateBody body) {
         return ResponseEntity.status(HttpStatus.CREATED).body(uploads.create(caller, new CreateRequest(body.name(),
                 body.esp(), body.country(), body.vertical(), body.removeDuplicates(), body.splitBy(), body.source(),
-                body.fileName(), body.fileSize(), body.driveUrl(), body.brandId())));
+                body.fileName(), body.fileSize(), body.driveUrl())));
     }
 
     @Operation(summary = "Where the upload stands", description = "`received` = bytes the server has written to "

@@ -78,7 +78,7 @@ public class SegmentSql {
         }
         if (!d.lists().isEmpty()) {
             List<Long> ids = resolve("lists", "select id from lists where workspace_id = " + workspace
-                    + " and public_id = ?", d.lists(), strict);
+                    + " and kind = 'CHECK' and public_id = ?", d.lists(), strict);
             where.add(ids.isEmpty() ? "false" : "exists (select 1 from list_members lm where lm.contact_id = c.id and "
                     + "lm.list_id in (" + csv(ids) + "))");
         }

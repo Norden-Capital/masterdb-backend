@@ -111,13 +111,13 @@ class ListUploadFlowTest extends ListFlowTestBase {
         assertThat(jdbc.queryForList("select seq from list_members m join lists l on l.id = m.list_id where "
                 + "l.public_id = ?::uuid order by seq", Integer.class, on)).containsExactly(1, 2, 3, 4);
 
-        // The same rows with Windows line ends (the very same file would be refused as already imported).
+        // The same rows with Windows line ends.
         String off = upload("Off", text.replace("\n", "\r\n"), ",\"removeDuplicates\":false");
         assertThat(importAndWait(off, null)).contains("\"records\":6", "\"duplicates\":2", "\"duplicatesRemoved\":false",
                 "\"inOtherLists\":4");
         assertThat(emails(off)).hasSize(6);
-        // One contact per address, whatever the case and the list.
-        assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isEqualTo(4);
+        // A list to check adds no contacts.
+        assertThat(jdbc.queryForObject("select count(*) from contacts", Integer.class)).isZero();
     }
 
     @Test

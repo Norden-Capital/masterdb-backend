@@ -7,7 +7,9 @@ public enum Action {
     EDIT("Edit"),
     DELETE("Delete"),
     EXPORT("Export"),
-    RUN("Run");
+    RUN("Run"),
+    /** Contacts → Import (V34). */
+    IMPORT("Import");
 
     private final String label;
 

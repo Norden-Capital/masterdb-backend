@@ -72,11 +72,10 @@ class DashboardOverviewFlowTest extends ListFlowTestBase {
         assertThat(res.statusCode()).as(res.body()).isEqualTo(201);
     }
 
+    /** A contacts import of this file (header "email") for the brand, checked: REVIEW (or FAILED). */
     String importFile(String name, String content, String brand) throws Exception {
-        String id = upload(name, content, ",\"brandId\":\"" + brand + "\"");
-        HttpResponse<String> started = post("/api/v1/lists/" + id + "/import", null);
-        assertThat(started.statusCode()).as(started.body()).isEqualTo(200);
-        waitFor(id, "\"status\":\"READY\"", "\"status\":\"REVIEW\"", "\"status\":\"FAILED\"");
+        String id = uploadImport(owner, name + ".csv", content);
+        mapImport(owner, id, "{\"hasHeader\":true,\"columns\":{\"EMAIL\":0},\"defaultBrandId\":\"" + brand + "\"}");
         return id;
     }
 
@@ -258,18 +257,22 @@ class DashboardOverviewFlowTest extends ListFlowTestBase {
         String none = member("LISTS:VIEW");
         assertThat(client.send("GET", "/api/v1/dashboard/overview", none, null).statusCode()).isEqualTo(403);
 
+        // Imports are Contacts → Import now: the card needs CONTACTS:IMPORT.
+        String importer = member("DASHBOARD:VIEW", "CONTACTS:IMPORT");
+        JsonNode im = cards(importer, false);
+        assertThat(im.has("imports")).isTrue();
+        assertThat(im.path("imports").path("canReview").asBoolean()).isTrue();
+
         String lists = member("DASHBOARD:VIEW", "LISTS:VIEW");
         JsonNode o = cards(lists, false);
-        assertThat(o.has("imports")).isTrue();
-        assertThat(o.path("imports").path("canReview").asBoolean()).isFalse();
-        for (String hidden : new String[] {"contacts", "health", "doNotEmail", "consent", "validation", "audiences",
-                "trend", "allBusinesses"}) {
+        for (String hidden : new String[] {"contacts", "health", "doNotEmail", "consent", "imports", "validation",
+                "audiences", "trend", "allBusinesses"}) {
             assertThat(o.has(hidden)).as(hidden).isFalse();
         }
         HttpResponse<String> raw = client.send("GET", "/api/v1/dashboard/overview", lists, null);
         assertThat(raw.body()).doesNotContain("x@dash.test", "a@dash.test");
 
-        String dne = member("DASHBOARD:VIEW", "DO_NOT_EMAIL:VIEW", "IMPORT_REVIEW:VIEW");
+        String dne = member("DASHBOARD:VIEW", "DO_NOT_EMAIL:VIEW");
         JsonNode d = cards(dne, false);
         assertThat(d.path("doNotEmail").path("global").asLong()).isEqualTo(1);
         assertThat(d.has("contacts")).isFalse();
@@ -290,7 +293,7 @@ class DashboardOverviewFlowTest extends ListFlowTestBase {
     }
 
     String list(String id) throws Exception {
-        return get("/api/v1/lists/" + id).body();
+        return get("/api/v1/contacts/imports/" + id).body();
     }
 
     static Instant at(String iso) {

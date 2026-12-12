@@ -190,7 +190,9 @@ Per-user grants on **module × action**, a permission is written `MODULE:ACTION`
 | Module | Actions |
 | --- | --- |
 | `DASHBOARD` | VIEW (added in M2, `V7__dashboard_permission.sql`: existing non-owner accounts got it) |
-| `CONTACTS`, `SEGMENTS` | VIEW, CREATE, EDIT, DELETE, EXPORT |
+| `CONTACTS` | VIEW, CREATE, EDIT, DELETE, EXPORT, IMPORT (IMPORT = Contacts → Import, `V34`: whoever had the retired `IMPORT_REVIEW` got it, with VIEW) |
+| `SEGMENTS` | VIEW, CREATE, EDIT, DELETE, EXPORT |
+| `IMPORT_REVIEW` | **Retired** in `V34` (held rows moved from Lists to Contacts → Import): not grantable, its rows became `CONTACTS:IMPORT` and were deleted |
 | `SUPPRESSION` | **Retired** in `V27` (never used; replaced by `DO_NOT_EMAIL`): not grantable, its rows were deleted |
 | `VALIDATION` | VIEW, RUN, EXPORT, DELETE |
 | `SERVERS` | VIEW, CREATE, EDIT, DELETE, RUN (`V12__servers.sql`; replaced the unused `VALIDATION_SERVERS`, whose grants moved over) |
@@ -546,32 +548,38 @@ real mail server.
 
 `lists/` (V19 on). A **list** is one uploaded file with the old app's fields: name, ESP, country,
 vertical, remove duplicates (yes/no) and split by N. Each list belongs to one **workspace**
-(the one the user worked in when adding it; see "Workspaces"); contacts are shared. Tables:
+(the one the user worked in when adding it; see "Workspaces"). **Since V34 a list is only for
+bounce checks** ("Upload list to check"): it adds no contacts, links no brand, checks no consent
+and holds no row. Bounces its validation finds still go on Do Not Email for every brand (see "Do
+Not Email"). Contacts come from **Contacts → Import** (see "Contacts import"), which shares this
+upload pipeline (`lists.kind` = `IMPORT`; every list call and query only sees `kind` = `CHECK`).
+Tables:
 
 | Table | What |
 | --- | --- |
 | `lists` | the details, the source (FILE from the PC, DRIVE from a Google Drive link), status, upload and import progress, the import report, the column mapping, the latest validation counts |
-| `contacts` | one row per address MasterDB holds, **normalised** (trimmed, lowercased, domain in ASCII): the same address in many lists is one contact. Deleting a list keeps its contacts (they are the master database) |
-| `list_members` | one address of a list in file order (`seq` 1..records), its part, its contact, the address as written and the file row's **own columns** (jsonb array, in the order of `lists.columns`) so exports can give them back |
+| `contacts` | one row per address MasterDB holds, **normalised** (trimmed, lowercased, domain in ASCII). Lists never add or delete contacts |
+| `list_members` | one address of a list in file order (`seq` 1..records), its part, its contact **when the address is one** (NULL otherwise; filled in when it becomes a contact later, by hand or by an import), the address as written and the file row's **own columns** (jsonb array, in the order of `lists.columns`) so exports can give them back |
 | `list_parts` | "split by N": parts of N members (a list that is not split has one part); each part can be validated on its own |
 | `list_import_rows` | UNLOGGED staging for an import (see below) |
 
 Indexes for 1M+ members: `(list_id, seq)` unique (a page of addresses is read by its numbers, never
-with a big OFFSET), `(list_id, part_no, seq)`, `(contact_id, list_id)`; `contacts.email` unique.
+with a big OFFSET), `(list_id, part_no, seq)`, `(contact_id, list_id)`, `lower(email)` (V34: "in other
+lists", the validation copy's repeats, members joining their contact); `contacts.email` unique.
 
 | Call | Permission |
 | --- | --- |
 | `GET /api/v1/lists` (`q` name, `esp`, `country`, `vertical`, `source`, `status`; sort name, records, esp, country, vertical, parts, createdAt, status, source) / `GET …/facets` | LISTS:VIEW |
 | `GET /api/v1/lists/{id}` → `{list, parts}` (report, progress, mapping, validation) / `GET …/{id}/emails?part=&q=` | LISTS:VIEW |
 | `PUT /api/v1/lists/{id}` `{name, esp, country, vertical}` (remove duplicates and split are fixed at import) | LISTS:EDIT |
-| `PUT /api/v1/lists/{id}/brand` `{brandId}`: the brand its contacts belong to (see "Contacts"); a READY list's contacts are linked at once, otherwise at import; 409 while importing. `LIST_BRAND_SET` | LISTS:EDIT |
 | `DELETE /api/v1/lists/{id}` (409 while a validation job runs on it) | LISTS:DELETE |
 | `GET /api/v1/lists/{id}/export?part=` → CSV with the file's own columns (UTF-8 BOM, `= + - @` defused), streamed | LISTS:EXPORT |
 
 Activity: `LIST_CREATED`, `LIST_UPLOADED`, `LIST_IMPORT_STARTED`, `LIST_IMPORTED`, `LIST_IMPORT_FAILED`,
 `LIST_UPDATED` (before → after), `LIST_DELETED`, `LIST_EXPORTED`.
 
-**Add list (job 2, `lists/imports/`).** The browser never sends a whole file in one request: the
+**Upload list to check (job 2, `lists/imports/`; "Add list" before V34).** The browser never
+sends a whole file in one request: the
 website's proxy runs on Vercel, which caps a request body at about 4.5 MB.
 
 1. `POST /api/v1/lists` with the details and either `source: FILE` + `fileName` (.txt or .csv; the
@@ -590,9 +598,9 @@ website's proxy runs on Vercel, which caps a request body at about 4.5 MB.
 4. `ListImporter` (one import at a time, state in the DB): streams the file (UTF-8, BOM dropped,
    RFC 4180 quotes, a record over 1,000,000 characters stops it with the line number), checks each
    address with the validation syntax rules, and COPYs the valid rows into the UNLOGGED
-   `list_import_rows`; then, 50,000 rows per transaction, adds contacts (`on conflict do nothing`)
-   and members in file order, dropping repeats when "remove duplicates" is yes (case ignored,
-   first one kept), numbering them and giving each its part. Progress: bytes read, then rows saved.
+   `list_import_rows`; then, 50,000 rows per transaction, adds the members in file order (each
+   pointing to its contact when the address already is one), dropping repeats when "remove
+   duplicates" is yes (case ignored, first one kept), numbering them and giving each its part. Progress: bytes read, then rows saved.
    After a restart an interrupted import starts again from the file (its members are cleared first).
    The file is deleted once the list is READY or FAILED.
 
@@ -600,8 +608,8 @@ website's proxy runs on Vercel, which caps a request body at about 4.5 MB.
 `invalid` (no valid address in the column), `duplicates` (repeats inside the file; removed or kept
 as `duplicatesRemoved` says), `inOtherLists` (addresses of this list already in another list,
 counted, never removed), `erased` (addresses skipped because they were erased: they never come
-back). A list can carry a **brand** (`brandId` in `POST /api/v1/lists`, or set later): its
-imported contacts are linked to that brand, the list being their first source (see "Contacts").
+back). Lists have no brand any more (`brandId` is ignored; `PUT …/{id}/brand` is gone); old lists
+keep their stored brand, unused.
 
 **Google Drive** (`DriveLink`, `DriveDownloader`): the link must be https on drive.google.com or
 docs.google.com (a file, `open?id=`, a Google Sheet → CSV export, a Google Doc → text export;
@@ -667,7 +675,8 @@ Activity: `BRAND_CREATED`, `BRAND_UPDATED` (before → after), `BRAND_ARCHIVED`,
 `contacts/` (V26). **One shared record per address** across every workspace (`contacts`, since
 V19: trimmed, lowercased; now also `publicId`, `firstName`, `lastName`, `phone`). Per brand,
 `contact_brands` says which brands a contact belongs to and its **first source** for that brand
-(`LIST_IMPORT` + the list's name and id, or `MANUAL` "Added by hand", and when): written once,
+(`CONTACT_IMPORT` + the row's source or the file's name and the import's id, `MANUAL` "Added by
+hand", or `LIST_IMPORT` + a list's name for links made by lists before V34, and when): written once,
 never overwritten. The **Contacts page of a workspace shows only contacts linked to one of its
 brands**; a contact of another business is 404 there.
 
@@ -677,10 +686,11 @@ workspace and show everywhere (`shared: true`); the others show only in their wo
 business never sees another's lists or brands).
 
 **What writes it:**
-- **List imports** (`ContactLinker`, set-based inside each 50,000-row chunk): new addresses become
-  contacts (+ `CREATED`), every imported contact gets `ADDED_TO_LIST` once per list, and when the
-  list has a brand the contacts not yet linked to it are linked (+ `BRAND_LINKED`, first source =
-  this list). A list without a brand links nobody until a brand is set on it.
+- **Contacts → Import** (`ContactImportWriter`, set-based inside each 50,000-row chunk): new
+  addresses become contacts (+ `CREATED` via `CONTACT_IMPORT`), existing ones get their empty
+  fields filled or overwritten (+ `EDITED` "before → after"), each row's contact is linked to the
+  row's brand (+ `BRAND_LINKED`), consent given in the file is recorded (+ `CONSENT_GIVEN`). See
+  "Contacts import". Lists add nothing since V34 (`ADDED_TO_LIST` entries are history).
 - **Validation:** when a job completes, each checked address that is a contact gets `VALIDATED`
   with its category in the job's workspace (background; a retried job replaces its entries).
   The contact page shows the latest one.
@@ -704,7 +714,7 @@ import (`erased` in the import report) and refused by hand (409 `CONTACT_ERASED`
 
 | Call | Permission |
 | --- | --- |
-| `GET /api/v1/contacts` (`q` address or name, `brand`, `source` LIST_IMPORT\|MANUAL, `domain`; sort email, domain, name, createdAt, firstSeenAt) → `{publicId, email, domain, firstName, lastName, brands:[{publicId,name}], firstSeenAt, createdAt}` | CONTACTS:VIEW |
+| `GET /api/v1/contacts` (`q` address or name, `brand`, `source` CONTACT_IMPORT\|LIST_IMPORT\|MANUAL, `domain`; sort email, domain, name, createdAt, firstSeenAt) → `{publicId, email, domain, firstName, lastName, brands:[{publicId,name}], firstSeenAt, createdAt}` | CONTACTS:VIEW |
 | `GET /api/v1/contacts/{id}` → with `brands` (+ first source), `lists` here, latest `validation` here / `GET …/{id}/timeline` (paged) | CONTACTS:VIEW |
 | `POST /api/v1/contacts` `{email, brandId, firstName?, lastName?, phone?}` → 201 `{created:true, contact}`, or 200 `{created:false, …}` for an existing address | CONTACTS:CREATE |
 | `PUT /api/v1/contacts/{id}` `{firstName, lastName, phone}` / `POST …/{id}/brands` `{brandId}` | CONTACTS:EDIT |
@@ -772,11 +782,10 @@ exist, or the domain takes no mail), becomes a **global `HARD_BOUNCE`** block, s
 Single checks (`/validation/check`) don't block: they are ad-hoc tests. A retried job adds nothing.
 
 **Lists respect blocks** (counted live, so a new block shows at once): the list's `report` has
-`blocked` (members blocked globally, for the whole business, or for the list's brand; a list
-without a brand counts global and business blocks only) and `usable` (= imported − blocked);
-each row of `GET /lists/{id}/emails` has `blocked` (the reason) when blocked; `GET
-/lists/{id}/export?excludeBlocked=true` leaves them out. Blocked addresses are still imported
-(the contact keeps its block); holding them at import is the next module's.
+`blocked` (members blocked globally or for the whole business: lists have no brand) and `usable`
+(= imported − blocked); each row of `GET /lists/{id}/emails` has `blocked` (the reason) when
+blocked; `GET /lists/{id}/export?excludeBlocked=true` leaves them out. A list keeps every row (it
+is a bounce check); a contacts import holds blocked rows and never imports them.
 
 | Call | Permission |
 | --- | --- |
@@ -790,52 +799,79 @@ Activity: `DNE_BLOCKED`, `DNE_UNBLOCKED`, `DNE_VALIDATION_BLOCKS`, `DNE_EXPORTED
 
 **Hooks for later modules:** `DoNotEmailService.add(...)` stores a block from a feed (bounces,
 complaints, unsubscribe links); `Blocks.appliesTo / blocked(...)` give the SQL condition
-"blocked for this brand" for segments, the audience builder and consent-checked imports, which
-apply the consent rule above.
+"blocked for this brand" for segments, the audience builder and contacts imports
+(`appliesToBrandExpr`: the brand of each row), which apply the consent rule above.
 
-#### Consent-checked imports (V28)
+#### Contacts import (V28 checks, V34 Contacts → Import)
 
-Every row of a file is checked **before anything is saved** (`ListImporter.checkRows`, set-based):
+`contacts/imports/`. **Contacts are added only here** (and one by one on the Contacts page). An
+import is a `lists` row with `kind` = `IMPORT`: it reuses the lists' upload (chunks or Drive link,
+`ListUploadService`), the column guess, the background reader (`ListImporter`), the staging table
+and `list_held_rows`; `ContactImportService` adds the mapping, the review and the views, and
+`ContactImportWriter` writes the contacts. Steps (statuses):
+
+1. **Upload** (UPLOADING / DOWNLOADING → MAPPING), as for lists; the import is named after the file.
+2. **Map columns** (`POST …/{id}/map`): each column → `EMAIL` (required), `FIRST_NAME`, `LAST_NAME`,
+   `PHONE`, `BRAND` (a brand's name, case ignored), `SOURCE`, `CONSENT` (yes/no: yes, y, true, 1,
+   x, opt-in, …), `CONSENT_DATE` (ISO date or date-time, or yyyy/mm/dd; day-first dates are not
+   guessed), `CONSENT_PROOF`; a column not listed is not imported. Defaults fill empty cells:
+   `defaultBrandId` (needed without a brand column: every contact belongs to a brand), `defaultSource`,
+   `defaultProof`. `existing`: `FILL_EMPTY` (default: an existing contact's empty fields are
+   filled) or `OVERWRITE` (the file's non-empty values replace them; each change is an `EDITED`
+   timeline entry "before → after", so nothing is lost). The preview's `guess` maps columns by
+   their header names. Stored in `lists.import_options`.
+3. **Check** (QUEUED → IMPORTING, phases READING, CHECKING → **REVIEW**, always: nothing is saved
+   before "Import"). Set-based (`ListImporter.checkImport`):
 
 | Row | What happens |
 | --- | --- |
+| no valid address, or the same address again in the file (the first row wins) | dropped, counted (`invalid`, `duplicates`) |
+| brand cell names no active brand of this business, or no brand at all | dropped, counted (`unknownBrand`) |
 | erased address (right to be forgotten) | never imported, never stored: only counted (`erased`) |
-| on Do Not Email for the list's brand (global, business, or that brand) | **held** as `BLOCKED` |
-| no valid consent for the list's brand, when the brand has `consentRequired` (`ConsentSql.valid`, same rule as the contact's consent) | **held** as `NO_CONSENT` |
-| anything else | clean |
+| on Do Not Email for the row's brand (global, business, or that brand) | **held** `BLOCKED`: **locked**, never imported |
+| the brand has `consentRequired` and the row has no valid consent (not given in the file with a proof and a wording to record it on, and none valid on record: `ConsentSql.valid`) | **held** `NO_CONSENT`: import anyway (without consent: it won't pass audiences for that brand) or drop, with a note |
+| anything else | ready: a new contact or an update (`readyNew`, `readyUpdates`) |
 
-Brands get `consentRequired` (default false; `POST/PUT /api/v1/brands`). A list without a brand
-only holds global and business blocks. When rows are held the import stops in status **REVIEW**
-(new `CHECKING` progress phase before it): nothing is saved, the file stays, the held rows go to
-`list_held_rows` (seq, address, cells, reason, `HELD | RELEASED | DROPPED`, who, when, note). A file
-with no held row imports straight through, as before. The commit reads and checks the file once
-more (a block added meanwhile is still held), imports the clean rows and the released ones; rows
-left held stay held and can be decided later from the ready list (a released row is then added
-after the list's last member). Releasing never lifts a block. A review never committed expires
-after `app.lists.review-expiry` (14 days). The list's brand can't change in REVIEW. Erasing a
-contact deletes its held rows.
+4. **Import** (`POST …/{id}/commit`, QUEUED → IMPORTING phase SAVING → READY): the file is read and
+   checked once more (a block added meanwhile is still held, and a row imported anyway that is
+   blocked now is held again), then per chunk: updates, new contacts, brand links (first source =
+   the row's source or the file's name), consent records for rows with consent yes + a proof + a
+   wording (latest wording version of the brand; dated by the file or now; not twice for the same
+   opt-in time; `CONSENT_GIVEN` on the timeline), and list members with these addresses join their
+   contact. Result: `created`, `updated` (contacts that actually changed), `consents`. Rows still
+   held stay held and can be decided later; one imported anyway then is written at once.
 
-**Same file twice:** the importer hashes the file while reading it (`lists.file_sha256`); a file
-already imported into the same workspace (any list not FAILED) fails with "This file was already
-imported into this business as “…” (date). The same file can't be imported twice." Another
-workspace, a changed file, or the same file after the first list was deleted is fine.
+`POST …/{id}/remap` goes back from REVIEW to MAPPING (the check and its decisions are forgotten);
+`DELETE …/{id}` cancels an import not written yet (409 once imported: contacts are never removed
+this way). A review left alone expires after `app.lists.review-expiry` (14 days). Erasing a contact
+deletes its held rows. **Same file twice:** the file's SHA-256 (`lists.file_sha256`) is refused
+when another import of this workspace (not FAILED) had it ("This file was already imported into
+this business as “…” (date). The same file can't be imported twice."). Lists may check the same
+file as often as needed.
 
 | Call | Permission |
 | --- | --- |
-| `GET /api/v1/lists/{id}` → `list.review {totalLines, invalid, clean, erased, holds:[{reason, held, released, dropped}], reviewedAt, reviewedBy}` (REVIEW, or READY with held/erased rows) | LISTS:VIEW |
-| `GET /api/v1/lists/{id}/held` (`reason`, `status`, `q`) → `{seq, email, reason, status, heldAt, decidedAt, decidedBy, note, memberSeq}` | IMPORT_REVIEW:VIEW |
-| `POST /api/v1/lists/{id}/held/release` `{reason?, seqs?, note}` → `{rows, list}` (note required; ≤ 1,000 seqs) | IMPORT_REVIEW:EDIT |
-| `POST /api/v1/lists/{id}/held/drop` `{reason?, seqs?, note}` → `{rows, list}` | IMPORT_REVIEW:EDIT |
-| `POST /api/v1/lists/{id}/commit` → the list (QUEUED); 409 unless REVIEW | LISTS:CREATE |
+| `GET /api/v1/contacts/imports` (newest first) / `GET …/{id}` → `{publicId, fileName, source, status, message, upload, progress, mapping {hasHeader, columns, fields, defaultBrand, defaultSource, defaultProof, existing}, review {totalLines, ready, readyNew, readyUpdates, invalid, duplicates, unknownBrand, dropped, erased, holds:[{reason, held, released, dropped}], reviewedAt, reviewedBy}, result {created, updated, consents, importedAt}, createdBy, createdAt}` | CONTACTS:IMPORT |
+| `POST /api/v1/contacts/imports` `{source, fileName, fileSize}` or `{source: DRIVE, driveUrl}` → 201 / `GET`, `PUT …/{id}/upload?offset=` / `GET …/{id}/preview` (+ `guess`) | CONTACTS:IMPORT |
+| `POST …/{id}/map` `{hasHeader?, columns: {FIELD: index}, defaultBrandId?, defaultSource?, defaultProof?, existing?}` / `POST …/{id}/remap` | CONTACTS:IMPORT |
+| `GET …/{id}/held` (`reason`, `status`, `q`) → `{seq, email, firstName, lastName, brand, reason, detail, locked, status, heldAt, decidedAt, decidedBy, note}` (`detail`: "Bounced (list check, 2026-11-30)", "Opt-in is empty", …) | CONTACTS:IMPORT |
+| `POST …/{id}/held/release` `{reason?: NO_CONSENT, seqs?, note}` (import anyway; 400 for `BLOCKED`) / `POST …/{id}/held/drop` `{reason?, seqs?, note}` → `{rows, imported}` (note required; ≤ 1,000 seqs) | CONTACTS:IMPORT |
+| `POST …/{id}/commit` (409 unless REVIEW) / `DELETE …/{id}` → 204 | CONTACTS:IMPORT |
 
-Permission `IMPORT_REVIEW` (VIEW, EDIT) is granted per Admin by the Owner. Activity:
-`LIST_IMPORT_HELD`, `LIST_IMPORT_COMMITTED`, `LIST_ROWS_RELEASED`, `LIST_ROWS_DROPPED`.
+Activity: `CONTACT_IMPORT_CREATED`, `_UPLOADED`, `_STARTED`, `_CHECKED`, `_ROWS_RELEASED`,
+`_ROWS_DROPPED`, `_COMMITTED`, `CONTACT_IMPORTED`, `CONTACT_IMPORT_FAILED`, `_CANCELLED` (counts and
+file names, never addresses).
 
-**Import speed:** the "added to list" timeline entries no longer use a per-row anti-join (on
-stale statistics it scanned the whole `contact_events` table for each member: quadratic on a first
-big import); after the first chunk of a big import the touched tables are analyzed. Locally, a
-200,000-row file against 100,000 blocks and 100,000 opt-ins: read + check 6 s, commit (read, check,
-save 100,000 members) 27 s.
+**V34 and the data that was there:** contacts made by lists before stay as they are (with their
+`LIST_IMPORT` first source and `ADDED_TO_LIST` entries). Lists that were waiting in REVIEW were
+queued again and finish as plain bounce-check lists (all their rows, no check; their undecided
+held rows were deleted): to add those addresses as contacts, import the file under Contacts →
+Import. Held rows of lists already READY stay in the table as history (no page shows them).
+`IMPORT_REVIEW` grants became `CONTACTS:IMPORT`.
+
+**Import speed:** after the first chunk of a big import the touched tables are analyzed (fresh
+statistics keep the next chunks on their indexes). Locally (V28), a 200,000-row file against
+100,000 blocks and 100,000 opt-ins: read + check 6 s, write 27 s.
 
 #### Validation freshness (V29)
 
@@ -985,7 +1021,7 @@ server's backup state (see "Backups page"); left out until the server has writte
 | `health` | fresh / stale / never checked (`app.validation.fresh-months`), last result per category (catch-all share = `CATCH_ALL` / checked) | CONTACTS:VIEW |
 | `doNotEmail` | active global blocks, this business's blocks (business + brand) and its unsubscribes, added in 7 days, newest 5 | DO_NOT_EMAIL:VIEW |
 | `consent` | per active brand, its linked contacts by VALID / EXPIRED / WITHDRAWN / NONE (the ConsentService rule as joins) | CONSENT:VIEW |
-| `imports` | newest 5 lists, rows still HELD and the lists that have them, duplicate files refused (30 days / all); `canReview` = IMPORT_REVIEW:VIEW | LISTS:VIEW |
+| `imports` | newest 5 contacts imports, rows still HELD and the imports that have them, duplicate files refused (30 days / all); `canReview` always true (kept for the API) | CONTACTS:IMPORT |
 | `validation` | running and newest 5 finished jobs, jobs in 7 days, nightly re-check (on/off, cap, last run, next run) | VALIDATION:VIEW |
 | `audiences` | exports in 7 days and their addresses, newest 5 exports (no segment counts: those take seconds) | AUDIENCES:VIEW |
 | `trend.weeks` | 12 Mondays (UTC): contacts linked by the end of each week; blocks that applied here then (a series is left out without its permission) | CONTACTS:VIEW / DO_NOT_EMAIL:VIEW |

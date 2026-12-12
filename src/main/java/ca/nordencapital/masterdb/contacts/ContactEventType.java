@@ -6,7 +6,7 @@ package ca.nordencapital.masterdb.contacts;
  * here (consent given, unsubscribed, blocked, email sent, …).
  */
 public enum ContactEventType {
-    /** The shared record was made (details.via: LIST_IMPORT or MANUAL). Shown in every workspace. */
+    /** The shared record was made (details.via: CONTACT_IMPORT, LIST_IMPORT before V34, or MANUAL). Shown in every workspace. */
     CREATED,
     /** Imported with a list of this workspace (details: list, listName). */
     ADDED_TO_LIST,

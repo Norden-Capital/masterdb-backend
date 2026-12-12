@@ -56,10 +56,11 @@ public class UploadFinish {
                     g.hasHeader(), g.emailColumn(), ListRow.json(g.columns()), Timestamp.from(clock.instant()), l.id());
             if (n == 1) {
                 Map<String, Object> d = new LinkedHashMap<>();
-                d.put("list", l.publicId().toString());
+                d.put(ListUploadService.noun(l).equals("list") ? "list" : "import", l.publicId().toString());
                 d.put("bytes", bytes);
                 d.put("source", l.source().name());
-                activity.recordIn(l.workspaceId(), ActivityAction.LIST_UPLOADED, caller == null ? Party.label("MasterDB")
+                activity.recordIn(l.workspaceId(), l.kind() == ListRow.Kind.CHECK ? ActivityAction.LIST_UPLOADED
+                        : ActivityAction.CONTACT_IMPORT_UPLOADED, caller == null ? Party.label("MasterDB")
                         : Party.of(caller), Party.label(l.name()), d);
             }
         });

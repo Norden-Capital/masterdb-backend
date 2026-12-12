@@ -207,8 +207,8 @@ public class BulkRunner implements DisposableBean {
             Integer n = tx.execute(s -> {
                 int added = jdbc.update("insert into validation_job_emails (job_id, seq, email, member_id) select ?, "
                         + "? + row_number() over (order by m.seq), m.email, m.id from list_members m where m.list_id = ? "
-                        + "and m.seq between ? and ? and not exists (select 1 from list_members p where p.contact_id = "
-                        + "m.contact_id and p.list_id = m.list_id and p.seq < m.seq and p.seq >= ?)", jobId, base,
+                        + "and m.seq between ? and ? and not exists (select 1 from list_members p where lower(p.email) = "
+                        + "lower(m.email) and p.list_id = m.list_id and p.seq < m.seq and p.seq >= ?)", jobId, base,
                         listId, start, to, first);
                 jdbc.update("update validation_jobs set total = total + ?, pending = pending + ?, message = ?, "
                         + "updated_at = ? where id = ? and status = 'PREPARING'", added, added, "Copying the list's "

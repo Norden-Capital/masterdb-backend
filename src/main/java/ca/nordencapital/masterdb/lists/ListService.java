@@ -4,9 +4,6 @@ import ca.nordencapital.masterdb.activity.ActivityAction;
 import ca.nordencapital.masterdb.activity.ActivityLog;
 import ca.nordencapital.masterdb.activity.ActivityLog.Party;
 import ca.nordencapital.masterdb.auth.session.AuthPrincipal;
-import ca.nordencapital.masterdb.brands.BrandService;
-import ca.nordencapital.masterdb.brands.BrandService.BrandRow;
-import ca.nordencapital.masterdb.contacts.ContactLinker;
 import ca.nordencapital.masterdb.donotemail.Blocks;
 import ca.nordencapital.masterdb.donotemail.DoNotEmailService;
 import ca.nordencapital.masterdb.lists.ListRow.Source;
@@ -39,7 +36,10 @@ import java.util.function.Consumer;
 /**
  * List management: the lists table, one list with its parts and members,
  * edit the details, delete, export the members with their own columns.
- * Upload and import live in {@code lists.upload} and {@code lists.imports}.
+ * Upload and import live in {@code lists.imports}. A list is only for bounce
+ * checks (kind CHECK): it adds no contacts, links no brand and holds no rows.
+ * Contacts imports (kind IMPORT) share the table and the upload pipeline but
+ * are never seen here (Contacts → Import).
  */
 @Service
 public class ListService {
@@ -56,13 +56,11 @@ public class ListService {
     private final Clock clock;
     private final TransactionTemplate tx;
     private final ObjectProvider<ListHooks> hooks;
-    private final BrandService brands;
-    private final ContactLinker linker;
     private final DoNotEmailService doNotEmail;
     private final Freshness freshness;
 
     public ListService(JdbcTemplate jdbc, ActivityLog activity, Clock clock, PlatformTransactionManager transactions,
-            ObjectProvider<ListHooks> hooks, BrandService brands, ContactLinker linker, DoNotEmailService doNotEmail,
+            ObjectProvider<ListHooks> hooks, DoNotEmailService doNotEmail,
             Freshness freshness) {
         this.freshness = freshness;
         this.jdbc = jdbc;
@@ -70,8 +68,6 @@ public class ListService {
         this.clock = clock;
         this.tx = new TransactionTemplate(transactions);
         this.hooks = hooks;
-        this.brands = brands;
-        this.linker = linker;
         this.doNotEmail = doNotEmail;
     }
 
@@ -86,15 +82,11 @@ public class ListService {
 
     /**
      * The import report. {@code imported} = members of the list; {@code erased} = addresses skipped because they
-     * were erased (right to be forgotten). {@code blocked} = members on Do Not Email for the list's brand (global and
-     * business blocks; brand blocks only when the list has a brand), counted live; {@code usable} = imported - blocked.
+     * were erased (right to be forgotten). {@code blocked} = members on Do Not Email (global and business blocks),
+     * counted live; {@code usable} = imported - blocked.
      */
     public record Report(long totalLines, int imported, long invalid, long duplicates, boolean duplicatesRemoved,
             long inOtherLists, long erased, long blocked, long usable) {
-    }
-
-    /** The brand the list's contacts are linked to. */
-    public record BrandRef(UUID publicId, String name, boolean archived) {
     }
 
     /** The column choice of the file. */
@@ -108,21 +100,8 @@ public class ListService {
     public record ListView(UUID publicId, String name, String esp, String country, String vertical,
             boolean removeDuplicates, int splitSize, Source source, String sourceName, Status status, String message,
             int records, int parts, Upload upload, Progress progress, Report report, Mapping mapping,
-            Validation validation, String createdBy, Instant createdAt, Instant importedAt, BrandRef brand,
-            Review review, FreshnessCounts freshness) {
-    }
-
-    /** Held rows of one reason: still held, released (imported after all), dropped. */
-    public record HoldCount(String reason, int held, int released, int dropped) {
-    }
-
-    /**
-     * The import check (consent-checked imports): lines, invalid lines, clean rows (imported or to import),
-     * erased addresses (held for good, never stored), held rows per reason with their decisions; who committed
-     * the review and when (null while it waits in REVIEW, or when nothing was held).
-     */
-    public record Review(long totalLines, long invalid, int clean, long erased, List<HoldCount> holds,
-            Instant reviewedAt, String reviewedBy) {
+            Validation validation, String createdBy, Instant createdAt, Instant importedAt,
+            FreshnessCounts freshness) {
     }
 
     /** Members whose address was validated less than 6 months ago (fresh), longer ago (stale), or never. */
@@ -157,11 +136,18 @@ public class ListService {
      * caller may not use that workspace at all).
      */
     public ListRow find(UUID publicId) {
-        List<ListRow> found = jdbc.query("select * from lists where public_id = ?", ListRow.MAPPER, publicId);
+        return find(publicId, ListRow.Kind.CHECK);
+    }
+
+    /** A list ({@code CHECK}) or a contacts import ({@code IMPORT}) by its public id: 404 for the other kind. */
+    public ListRow find(UUID publicId, ListRow.Kind kind) {
+        List<ListRow> found = jdbc.query("select * from lists where public_id = ? and kind = ?", ListRow.MAPPER,
+                publicId, kind.name());
+        String what = kind == ListRow.Kind.CHECK ? "list" : "import";
         if (found.isEmpty()) {
-            throw new NotFoundException("This list is not in MasterDB.");
+            throw new NotFoundException("This " + what + " is not in MasterDB.");
         }
-        CurrentWorkspace.check(found.getFirst().workspaceId(), "This list is not in this workspace.");
+        CurrentWorkspace.check(found.getFirst().workspaceId(), "This " + what + " is not in this workspace.");
         return found.getFirst();
     }
 
@@ -197,6 +183,7 @@ public class ListService {
         List<String> parts = new ArrayList<>();
         parts.add("l.workspace_id = ?");
         args.add(CurrentWorkspace.id());
+        parts.add("l.kind = 'CHECK'");
         if (f.q() != null && !f.q().isBlank()) {
             parts.add("lower(l.name) like ? escape '\\'");
             args.add(like(f.q()));
@@ -225,7 +212,8 @@ public class ListService {
     }
 
     private List<String> distinct(String column) {
-        return jdbc.queryForList("select distinct " + column + " from lists where workspace_id = ? and " + column
+        return jdbc.queryForList("select distinct " + column + " from lists where workspace_id = ? and kind = 'CHECK' "
+                + "and " + column
                 + " <> '' order by " + column + " limit 500", String.class, CurrentWorkspace.id());
     }
 
@@ -245,7 +233,6 @@ public class ListService {
     /** {@code withFreshness}: count fresh / stale / never-checked members (one list's page, not the table). */
     public ListView view(ListRow l, boolean withFreshness) {
         boolean imported = l.status() == Status.READY;
-        Review review = review(l);
         FreshnessCounts fresh = imported && withFreshness ? freshness(l) : null;
         long blocked = imported ? doNotEmail.blockedInList(l) : 0;
         Report report = l.importedAt() == null && !imported ? null : new Report(l.totalLines(), l.records(),
@@ -262,51 +249,18 @@ public class ListService {
         return new ListView(l.publicId(), l.name(), l.esp(), l.country(), l.vertical(), l.removeDuplicates(),
                 l.splitSize(), l.source(), l.sourceName(), l.status(), l.message(), l.records(), l.parts(),
                 new Upload(l.fileSize(), l.received()), progress, report, mapping, validation, l.actorLabel(),
-                l.createdAt(), l.importedAt(), brand(l.brandId()), review, fresh);
+                l.createdAt(), l.importedAt(), fresh);
     }
 
-    /** The review of the import check: in REVIEW, and on a ready list whose check held or skipped rows. */
-    private Review review(ListRow l) {
-        boolean anyHeld = l.heldBlocked() + l.heldNoConsent() > 0;
-        if (l.status() != Status.REVIEW && !(l.status() == Status.READY && (anyHeld || l.erased() > 0))) {
-            return null;
-        }
-        List<HoldCount> holds = new ArrayList<>();
-        if (anyHeld) {
-            Map<String, int[]> by = new LinkedHashMap<>();
-            by.put("BLOCKED", new int[3]);
-            by.put("NO_CONSENT", new int[3]);
-            jdbc.query("select reason, status, count(*) from list_held_rows where list_id = ? group by reason, status",
-                    rs -> {
-                        int[] c = by.computeIfAbsent(rs.getString(1), k -> new int[3]);
-                        int i = switch (rs.getString(2)) {
-                            case "HELD" -> 0;
-                            case "RELEASED" -> 1;
-                            default -> 2;
-                        };
-                        c[i] = rs.getInt(3);
-                    }, l.id());
-            by.forEach((reason, c) -> holds.add(new HoldCount(reason, c[0], c[1], c[2])));
-        }
-        return new Review(l.totalLines(), l.invalid(), l.cleanRows(), l.erased(), holds, l.reviewedAt(),
-                l.reviewedBy());
-    }
-
-    /** Fresh / stale / never-checked members of a ready list (live, from contacts.validated_at). */
+    /**
+     * Fresh / stale / never-checked members of a ready list (live, from contacts.validated_at). A member whose
+     * address is not a contact counts as never checked here (its results are on the list's validation).
+     */
     private FreshnessCounts freshness(ListRow l) {
         return jdbc.queryForObject("select count(*) filter (where c.validated_at >= ?), count(*) filter (where "
-                + "c.validated_at < ?), count(*) filter (where c.validated_at is null) from list_members m join "
+                + "c.validated_at < ?), count(*) filter (where c.validated_at is null) from list_members m left join "
                 + "contacts c on c.id = m.contact_id where m.list_id = ?", (rs, n) -> new FreshnessCounts(
                 rs.getLong(1), rs.getLong(2), rs.getLong(3)), freshness.cutoffTs(), freshness.cutoffTs(), l.id());
-    }
-
-    private BrandRef brand(Long brandId) {
-        if (brandId == null) {
-            return null;
-        }
-        return jdbc.query("select public_id, name, archived_at from brands where id = ?", (rs, n) -> new BrandRef(
-                rs.getObject(1, UUID.class), rs.getString(2), rs.getTimestamp(3) != null), brandId).stream()
-                .findFirst().orElse(null);
     }
 
     private ListHooks.RunningJob running(long listId, Integer part) {
@@ -369,11 +323,10 @@ public class ListService {
             rs.getInt(2), rs.getString(3), ListRow.strings(rs.getString(4)),
             rs.getMetaData().getColumnCount() >= 5 ? rs.getString(5) : null);
 
-    /** The reason of a member's active block for the list's brand (global first), as a select column. */
+    /** The reason of a member's active global or business block (global first), as a select column. */
     private static String blockedColumn(ListRow l) {
-        return "(select s.reason from contacts c join suppressions s on s.email = c.email where c.id = m.contact_id "
-                + "and " + Blocks.appliesTo("s", l.workspaceId(), l.brandId()) + " order by (s.scope = 'GLOBAL') desc "
-                + "limit 1) as blocked";
+        return "(select s.reason from suppressions s where s.email = lower(m.email) and "
+                + Blocks.appliesTo("s", l.workspaceId(), null) + " order by (s.scope = 'GLOBAL') desc limit 1) as blocked";
     }
 
     /**
@@ -400,8 +353,8 @@ public class ListService {
         int to = last;
         jdbc.query(con -> {
             var ps = con.prepareStatement("select seq, part_no, email, fields from list_members m where list_id = ? "
-                    + "and seq between ? and ?" + (excludeBlocked ? " and not exists (select 1 from contacts c where c.id = "
-                    + "m.contact_id and " + Blocks.blocked("c.email", l.workspaceId(), l.brandId()) + ")" : "")
+                    + "and seq between ? and ?" + (excludeBlocked ? " and not "
+                    + Blocks.blocked("lower(m.email)", l.workspaceId(), null) : "")
                     + " order by seq");
             ps.setFetchSize(2000);
             ps.setLong(1, l.id());
@@ -447,46 +400,13 @@ public class ListService {
         return view(find(publicId));
     }
 
-    /**
-     * Sets (or changes) the brand the list's contacts belong to. A ready list's
-     * contacts are linked at once (those already linked keep their first
-     * source); a list not imported yet links them when the import runs. Not
-     * while the import is running.
-     */
-    public ListView setBrand(AuthPrincipal caller, UUID publicId, UUID brandId) {
-        ListRow l = find(publicId);
-        if (brandId == null) {
-            throw BadRequestException.validation("brandId", "is required");
-        }
-        BrandRow b = brands.usable("brandId", brandId);
-        if (l.status().busy()) {
-            throw new ConflictException("This list is being imported. Set its brand once the import is done.");
-        }
-        if (l.status() == Status.REVIEW) {
-            throw new ConflictException("This import waits for review (its rows were checked for this brand). "
-                    + "Commit it first, or delete it and add it again with the other brand.");
-        }
-        if (b.id() == (l.brandId() == null ? -1 : l.brandId())) {
-            return view(l);
-        }
-        BrandRef before = brand(l.brandId());
-        tx.executeWithoutResult(s -> {
-            Timestamp now = Timestamp.from(clock.instant());
-            jdbc.update("update lists set brand_id = ?, updated_at = ? where id = ?", b.id(), now, l.id());
-            int linked = l.status() != Status.READY ? 0 : linker.link(new ContactLinker.ListRef(l.id(), l.publicId(),
-                    l.name(), l.workspaceId(), b.id(), b.name()), null, null, now, Party.of(caller));
-            Map<String, Object> d = new LinkedHashMap<>();
-            d.put("list", l.publicId().toString());
-            d.put("brand", (before == null ? "—" : before.name()) + " → " + b.name());
-            d.put("linked", linked);
-            activity.record(ActivityAction.LIST_BRAND_SET, Party.of(caller), Party.label(l.name()), d);
-        });
-        return view(find(publicId));
-    }
-
     /** Deletes the list, its parts and members (contacts stay: they are the master database). */
     public void delete(AuthPrincipal caller, UUID publicId) {
-        ListRow l = find(publicId);
+        delete(caller, find(publicId), ActivityAction.LIST_DELETED);
+    }
+
+    /** Deletes a list or a contacts import (its held rows go with it), logged as {@code action}. */
+    public void delete(AuthPrincipal caller, ListRow l, ActivityAction action) {
         for (ListHooks h : hooks.orderedStream().toList()) {
             String why = h.blocksDelete(l);
             if (why != null) {
@@ -497,10 +417,10 @@ public class ListService {
             jdbc.update("delete from list_import_rows where list_id = ?", l.id());
             jdbc.update("delete from lists where id = ?", l.id());
             Map<String, Object> d = new LinkedHashMap<>();
-            d.put("list", l.publicId().toString());
+            d.put(l.kind() == ListRow.Kind.CHECK ? "list" : "import", l.publicId().toString());
             d.put("records", l.records());
             d.put("status", l.status().name());
-            activity.record(ActivityAction.LIST_DELETED, Party.of(caller), Party.label(l.name()), d);
+            activity.record(action, Party.of(caller), Party.label(l.name()), d);
         });
         hooks.orderedStream().forEach(h -> h.deleted(l));
     }

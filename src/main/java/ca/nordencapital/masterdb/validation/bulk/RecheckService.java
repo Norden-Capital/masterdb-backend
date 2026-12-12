@@ -28,8 +28,9 @@ import java.util.UUID;
 
 /**
  * The nightly re-check: addresses whose validation is stale (older than 6
- * months) and that are in a ready list are checked again with MasterDB's own
- * SMTP checker, as normal bulk jobs (source RECHECK, one per workspace) on
+ * months) and that are contacts of a business (linked to one of its brands)
+ * or members of a ready list are checked again with MasterDB's own SMTP
+ * checker, as normal bulk jobs (source RECHECK, one per workspace) on
  * every ready server, so the usual pacing and pauses apply, and a completed
  * job feeds the contacts' freshness and the Do Not Email blocks like any bulk
  * job. OFF by default; at most {@code daily_cap} addresses per UTC day over
@@ -76,9 +77,9 @@ public class RecheckService {
 
     public Settings settings() {
         Timestamp cutoff = freshness.cutoffTs();
-        Long stale = jdbc.queryForObject("select count(*) from contacts c where c.validated_at < ? and exists (select 1 "
-                + "from list_members m join lists l on l.id = m.list_id where m.contact_id = c.id and l.status = "
-                + "'READY')", Long.class, cutoff);
+        Long stale = jdbc.queryForObject("select count(*) from contacts c where c.validated_at < ? and (exists (select "
+                + "1 from contact_brands cb where cb.contact_id = c.id) or exists (select 1 from list_members m join "
+                + "lists l on l.id = m.list_id where m.contact_id = c.id and l.status = 'READY'))", Long.class, cutoff);
         int today = queuedToday();
         return jdbc.queryForObject("select * from validation_recheck where id = 1", (rs, n) -> new Settings(
                 rs.getBoolean("enabled"), rs.getInt("daily_cap"), freshness.months(), today, stale == null ? 0 : stale,
@@ -134,8 +135,8 @@ public class RecheckService {
             return finish(0, List.of(), "No server is ready to validate (connected, with a linked domain).");
         }
         Timestamp cutoff = freshness.cutoffTs();
-        List<Long> workspaces = jdbc.queryForList("select distinct workspace_id from lists where status = 'READY' "
-                + "order by workspace_id", Long.class);
+        List<Long> workspaces = jdbc.queryForList("select workspace_id from lists where status = 'READY' union select "
+                + "workspace_id from contact_brands order by 1", Long.class);
         int queued = 0;
         List<UUID> jobs = new ArrayList<>();
         for (long ws : workspaces) {
@@ -147,12 +148,13 @@ public class RecheckService {
                 continue;
             }
             List<String> emails = jdbc.queryForList("select c.email from contacts c where c.validated_at < ? and "
+                    + "(exists (select 1 from contact_brands cb where cb.contact_id = c.id and cb.workspace_id = ?) or "
                     + "exists (select 1 from list_members m join lists l on l.id = m.list_id where m.contact_id = c.id "
-                    + "and l.status = 'READY' and l.workspace_id = ?) and not exists (select 1 from suppressions s where "
+                    + "and l.status = 'READY' and l.workspace_id = ?)) and not exists (select 1 from suppressions s where "
                     + "s.email = c.email and s.scope = 'GLOBAL' and s.removed_at is null) and not exists (select 1 from "
                     + "validation_job_emails e join validation_jobs j on j.id = e.job_id where j.source = 'RECHECK' and "
                     + "j.status in ('PREPARING', 'RUNNING') and lower(e.email) = c.email) order by c.validated_at, c.id "
-                    + "limit ?", String.class, cutoff, ws, remaining);
+                    + "limit ?", String.class, cutoff, ws, ws, remaining);
             if (emails.isEmpty()) {
                 continue;
             }
