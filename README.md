@@ -1037,6 +1037,15 @@ sent at once and a background thread recounts; `refresh=true` recounts at once (
 A count over 1 s is logged at INFO with the time per part. Benchmark (`DashboardScaleTest`,
 `-Ddashboard.scale=400000`, embedded PG on a PC): 400,000 contacts → first count ~2.3 s
 (stale or fresh statistics), cached 10–15 ms; 100,000 → 0.7–0.9 s.
+#### Storage line
+
+`storage/`. `GET /api/v1/storage` → `{usedBytes, totalBytes, databaseBytes, filesBytes, countedAt}` for the line at
+the bottom of the second sidebar ("Storage: 3.2 GB of 80 GB"): the PostgreSQL database
+(`pg_database_size`) plus stored files (uploads waiting to be imported in `APP_LISTS_UPLOAD_DIR`, and the
+database backups listed in the backup status file), out of the size of the disk the uploads live on.
+Counted at most every `app.storage.cache` (5 minutes). Any signed-in user, read-only; 204 when the numbers
+can't be read (the website then hides the line).
+
 #### Users, invitations, my account (M1.5)
 
 | Call | Permission | What |
