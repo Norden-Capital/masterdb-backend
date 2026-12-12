@@ -975,6 +975,32 @@ Open sessions use the same rule as sign-in (not revoked, before the absolute end
 idle limit, account ACTIVE). **For the Owner only**, `lastBackup` `{at, ok, sizeBytes}` from the
 server's backup state (see "Backups page"); left out until the server has written one.
 
+
+**Module cards** (second half): `GET /api/v1/dashboard/overview[?refresh=true]` (DASHBOARD:VIEW,
+403 `WORKSPACE_REQUIRED` without a current workspace). The current workspace only:
+
+| Card | Numbers | Sent only with |
+|---|---|---|
+| `contacts` | total, new in 7 / 30 days (first link to this business), by brand, by first source type + top 5 sources | CONTACTS:VIEW |
+| `health` | fresh / stale / never checked (`app.validation.fresh-months`), last result per category (catch-all share = `CATCH_ALL` / checked) | CONTACTS:VIEW |
+| `doNotEmail` | active global blocks, this business's blocks (business + brand) and its unsubscribes, added in 7 days, newest 5 | DO_NOT_EMAIL:VIEW |
+| `consent` | per active brand, its linked contacts by VALID / EXPIRED / WITHDRAWN / NONE (the ConsentService rule as joins) | CONSENT:VIEW |
+| `imports` | newest 5 lists, rows still HELD and the lists that have them, duplicate files refused (30 days / all); `canReview` = IMPORT_REVIEW:VIEW | LISTS:VIEW |
+| `validation` | running and newest 5 finished jobs, jobs in 7 days, nightly re-check (on/off, cap, last run, next run) | VALIDATION:VIEW |
+| `audiences` | exports in 7 days and their addresses, newest 5 exports (no segment counts: those take seconds) | AUDIENCES:VIEW |
+| `trend.weeks` | 12 Mondays (UTC): contacts linked by the end of each week; blocks that applied here then (a series is left out without its permission) | CONTACTS:VIEW / DO_NOT_EMAIL:VIEW |
+| `allBusinesses` | distinct contacts over every business (a contact in two counts once), global blocks, per workspace contacts + business blocks | Owner |
+
+No sending numbers (sent, opens, clicks, revenue): MasterDB doesn't send.
+
+How it stays fast: every card is one set-based statement in one read-only transaction with
+`SET LOCAL enable_nestloop = off` and `SET LOCAL work_mem = '64MB'` (both end with the transaction;
+no global setting). The whole summary of a workspace is cached for `app.dashboard.cache-ttl`
+(`APP_DASHBOARD_CACHE_TTL`, default 2 minutes) and cut per caller. Past the TTL the old copy is
+sent at once and a background thread recounts; `refresh=true` recounts at once (at most every 5 s).
+A count over 1 s is logged at INFO with the time per part. Benchmark (`DashboardScaleTest`,
+`-Ddashboard.scale=400000`, embedded PG on a PC): 400,000 contacts → first count ~2.3 s
+(stale or fresh statistics), cached 10–15 ms; 100,000 → 0.7–0.9 s.
 #### Users, invitations, my account (M1.5)
 
 | Call | Permission | What |
